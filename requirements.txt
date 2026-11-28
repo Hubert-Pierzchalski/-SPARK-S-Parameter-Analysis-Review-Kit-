@@ -1,0 +1,9 @@
+numpy
+scipy
+pandas
+matplotlib
+PySide6
+scikit-rf
+reportlab
+pytest
+# milestone 6 only (building the .exe): pyinstaller
