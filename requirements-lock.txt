@@ -1,0 +1,30 @@
+# Full transitive dependency lockfile verified on Windows (CPython 3.14.10).
+# Regenerate with: .venv\Scripts\python.exe -m pip freeze > requirements-lock.txt
+charset-normalizer==3.5.3
+colorama==0.4.6
+contourpy==1.4.0
+cycler==0.12.1
+fonttools==4.69.1
+iniconfig==2.3.1
+kiwisolver==1.5.1
+matplotlib==3.11.2
+numpy==2.5.5
+packaging==26.4
+pandas==3.1.1
+pillow==13.0.0
+pluggy==1.7.0
+Pygments==2.21.0
+pyparsing==3.3.3
+PySide6==6.12.0
+PySide6_Addons==6.12.0
+PySide6_Essentials==6.12.0
+PySide6_Pdf==6.12.0.140
+PySide6_WebEngine==6.12.0.140
+pytest==9.2.0
+python-dateutil==4.0.0
+reportlab==5.1.2
+scikit-rf==2.2.0
+scipy==1.18.1
+shiboken6==6.12.0
+typing_extensions==4.16.0
+tzdata==2026.6
