@@ -10,6 +10,8 @@ from matplotlib.backends.backend_qtagg import (
     FigureCanvasQTAgg,
     NavigationToolbar2QT,
 )
+
+from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
 from PySide6.QtCore import QObject, QThread, Qt, Signal
 from PySide6.QtGui import QAction, QBrush, QColor
@@ -27,6 +29,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSplitter,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -278,15 +281,58 @@ class MainWindow(QMainWindow):
 
         right_splitter.addWidget(plot_container)
 
+        # Bottom section: message log + external legend
+        bottom_container = QWidget(self)
+        bottom_layout = QHBoxLayout(bottom_container)
+        bottom_layout.setContentsMargins(4, 4, 0, 0)
+
+        bottom_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+
+        # Message log
         log_container = QWidget(self)
         log_layout = QVBoxLayout(log_container)
-        log_layout.setContentsMargins(4, 4, 0, 0)
+        log_layout.setContentsMargins(0, 0, 0, 0)
+
         log_layout.addWidget(QLabel("Message Log:", self))
+
         self._log_box = QPlainTextEdit(self)
         self._log_box.setReadOnly(True)
         self._log_box.setMaximumBlockCount(1000)
+
         log_layout.addWidget(self._log_box)
-        right_splitter.addWidget(log_container)
+
+        bottom_splitter.addWidget(log_container)
+
+        # External scrollable legend
+        legend_container = QWidget(self)
+        legend_layout = QVBoxLayout(legend_container)
+        legend_layout.setContentsMargins(0, 0, 0, 0)
+
+        legend_layout.addWidget(QLabel("Legend:", self))
+
+        self._legend_scroll = QScrollArea(self)
+        self._legend_scroll.setWidgetResizable(True)
+        self._legend_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+
+        self._legend_content = QWidget()
+        self._legend_layout = QVBoxLayout(self._legend_content)
+        self._legend_layout.setContentsMargins(4, 4, 4, 4)
+        self._legend_layout.setSpacing(5)
+        self._legend_layout.addStretch(1)
+
+        self._legend_scroll.setWidget(self._legend_content)
+        legend_layout.addWidget(self._legend_scroll)
+
+        bottom_splitter.addWidget(legend_container)
+
+        # Initial proportions: log gets more space than legend
+        bottom_splitter.setSizes([550, 230])
+
+        bottom_layout.addWidget(bottom_splitter)
+
+        right_splitter.addWidget(bottom_container)
         right_splitter.setSizes([600, 160])
 
         main_splitter.addWidget(right_splitter)
@@ -643,8 +689,61 @@ class MainWindow(QMainWindow):
         for msg in warnings:
             self.log_message(msg, level="WARN")
 
+        self._refresh_legend()
+
         self._figure.tight_layout()
         self._canvas.draw_idle()
+
+    def _refresh_legend(self) -> None:
+        """Rebuild the external legend using the current Matplotlib plot."""
+
+        # Remove previous legend entries, preserving the stretch item.
+        while self._legend_layout.count():
+            item = self._legend_layout.takeAt(0)
+            widget = item.widget()
+
+            if widget is not None:
+                widget.deleteLater()
+
+        handles, labels = self._axes.get_legend_handles_labels()
+
+        for handle, label in zip(handles, labels):
+            if not label or label.startswith("_"):
+                continue
+
+            color = handle.get_color()
+
+            # Create one row for each plotted measurement.
+            row = QWidget(self._legend_content)
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(2, 2, 2, 2)
+            row_layout.setSpacing(8)
+
+            # Coloured line matching Matplotlib.
+            color_swatch = QLabel(row)
+            color_swatch.setFixedSize(24, 3)
+
+
+            hex_color = to_hex(color)
+
+            color_swatch.setStyleSheet(
+                f"background-color: {hex_color};"
+                f"border: none;"
+            )
+
+            row_layout.addWidget(color_swatch)
+
+            # Measurement label.
+            text_label = QLabel(label, row)
+            text_label.setWordWrap(True)
+            text_label.setToolTip(label)
+
+            row_layout.addWidget(text_label, stretch=1)
+
+            self._legend_layout.addWidget(row)
+
+        # Keep entries aligned at the top.
+        self._legend_layout.addStretch(1)
 
     def _reset_zoom(self) -> None:
         self._toolbar.home()

@@ -292,17 +292,6 @@ def plot_frequency_quantity(
     else:
         ax.set_title(base_title, fontfamily="serif")
 
-    ncol = 2 if len(ordered) >= 4 else 1
-    legend_loc = "upper left" if quantity == "y" else "upper right"
-    legend = ax.legend(
-        loc=legend_loc,
-        ncol=ncol,
-        frameon=False,
-        prop={"family": "serif", "size": 9},
-    )
-    if legend is not None:
-        legend.set_zorder(5)
-
     _apply_reference_axes_style(ax, x_scale=actual_x_scale, y_scale=actual_y_scale)
     return warnings
 
