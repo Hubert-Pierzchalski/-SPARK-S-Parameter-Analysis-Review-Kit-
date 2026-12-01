@@ -8,25 +8,18 @@ from matplotlib.axes import Axes
 from matplotlib.ticker import AutoMinorLocator
 import numpy as np
 
-from spark.analysis.s11 import has_non_positive, hz_to_ghz, s11_view_arrays
+from spark.analysis.impedance import (
+    calculate_impedance,
+    quantity_view_arrays,
+    s11_to_admittance,
+)
+from spark.analysis.s11 import has_non_positive, hz_to_ghz
 from spark.gui.models import MeasurementEntry
 from spark.io.filenames import format_legend_label
 
-_S11_VIEW_YLABELS: dict[str, str] = {
-    "re_im": r"$S_{11}$",
-    "mag": r"$|S_{11}|$",
-    "re": r"$\mathrm{Re}(S_{11})$",
-    "im": r"$\mathrm{Im}(S_{11})$",
-}
-
-_S11_VIEW_TITLES: dict[str, str] = {
-    "re_im": r"$S_{11}$ ($\mathrm{Re}$ & $\mathrm{Im}$)",
-    "mag": r"$|S_{11}|$",
-    "re": r"$\mathrm{Re}(S_{11})$",
-    "im": r"$\mathrm{Im}(S_{11})$",
-}
-
 _FALLBACK_COLOR = (0.45, 0.45, 0.45, 1.0)
+_VALID_QUANTITIES = ("s11", "z", "y")
+_VALID_VIEWS = ("re_im", "mag", "re", "im")
 
 
 def assign_magma_colors(
@@ -88,28 +81,122 @@ def _sort_entries_for_plot(
     )
 
 
-def plot_s11(
+def _quantity_labels(
+    quantity: str,
+    view: str,
+    *,
+    unit: str,
+    z0_ohm: float,
+) -> tuple[str, str]:
+    """Return (y_axis_label, base_plot_title) for a quantity/view pair."""
+    if quantity == "s11":
+        ylabels = {
+            "re_im": r"$S_{11}$",
+            "mag": r"$|S_{11}|$",
+            "re": r"$\mathrm{Re}(S_{11})$",
+            "im": r"$\mathrm{Im}(S_{11})$",
+        }
+        titles = {
+            "re_im": r"$S_{11}$ ($\mathrm{Re}$ & $\mathrm{Im}$)",
+            "mag": r"$|S_{11}|$",
+            "re": r"$\mathrm{Re}(S_{11})$",
+            "im": r"$\mathrm{Im}(S_{11})$",
+        }
+        return ylabels[view], titles[view]
+
+    if quantity == "z":
+        ylabels = {
+            "re_im": r"impedance [$\Omega$]",
+            "mag": r"$|Z|$ [$\Omega$]",
+            "re": r"$\mathrm{Re}(Z)$ [$\Omega$]",
+            "im": r"$\mathrm{Im}(Z)$ [$\Omega$]",
+        }
+        titles = {
+            "re_im": rf"$Z$ ($\mathrm{{Re}}$ solid, $\mathrm{{Im}}$ dashed, $Z_0 = {z0_ohm:g}\ \Omega$)",
+            "mag": rf"$|Z|$ ($Z_0 = {z0_ohm:g}\ \Omega$)",
+            "re": rf"$\mathrm{{Re}}(Z)$ ($Z_0 = {z0_ohm:g}\ \Omega$)",
+            "im": rf"$\mathrm{{Im}}(Z)$ ($Z_0 = {z0_ohm:g}\ \Omega$)",
+        }
+        return ylabels[view], titles[view]
+
+    ylabels = {
+        "re_im": rf"admittance [{unit}]",
+        "mag": rf"$|Y|$ [{unit}]",
+        "re": rf"$\mathrm{{Re}}(Y)$ [{unit}]",
+        "im": rf"$\mathrm{{Im}}(Y)$ [{unit}]",
+    }
+    titles = {
+        "re_im": rf"$Y$ ($\mathrm{{Re}}$ solid, $\mathrm{{Im}}$ dashed, $Z_0 = {z0_ohm:g}\ \Omega$)",
+        "mag": rf"$|Y|$ ($Z_0 = {z0_ohm:g}\ \Omega$)",
+        "re": rf"$\mathrm{{Re}}(Y)$ ($Z_0 = {z0_ohm:g}\ \Omega$)",
+        "im": rf"$\mathrm{{Im}}(Y)$ ($Z_0 = {z0_ohm:g}\ \Omega$)",
+    }
+    return ylabels[view], titles[view]
+
+
+def plot_frequency_quantity(
     ax: Axes,
     entries: Sequence[MeasurementEntry],
     *,
+    quantity: str = "s11",
     view: str = "re_im",
+    z0_ohm: float = 50.0,
     x_scale: str = "linear",
     y_scale: str = "linear",
 ) -> list[str]:
-    """Render S11 traces onto ``ax`` and return any scale/plot warning messages."""
+    """Render S11, Z, or Y versus frequency onto ``ax`` and return warnings."""
+    if quantity not in _VALID_QUANTITIES:
+        raise ValueError(f"Unsupported quantity: {quantity!r}")
+    if view not in _VALID_VIEWS:
+        raise ValueError(f"Unsupported view: {view!r}")
+
     ax.clear()
     warnings: list[str] = []
 
-    if view not in _S11_VIEW_YLABELS:
-        raise ValueError(f"Unsupported S11 view: {view!r}")
-
     ordered = _sort_entries_for_plot(entries)
     if not ordered:
+        ylabel, _ = _quantity_labels(quantity, view, unit="S", z0_ohm=z0_ohm)
         ax.set_xlabel(r"$f$ [GHz]", fontfamily="serif")
-        ax.set_ylabel(_S11_VIEW_YLABELS[view], fontfamily="serif")
+        ax.set_ylabel(ylabel, fontfamily="serif")
         ax.set_title("No measurements selected", fontfamily="serif")
         _apply_reference_axes_style(ax, x_scale="linear", y_scale="linear")
         return warnings
+
+    raw_series: list[np.ndarray] = []
+    for entry in ordered:
+        if quantity == "s11":
+            values = entry.measurement.s11
+            masked = 0
+        elif quantity == "z":
+            values, masked = calculate_impedance(entry.measurement.s11, z0_ohm=z0_ohm)
+            if masked > 0:
+                warnings.append(
+                    f"{entry.label}: masked {masked} open-circuit/non-finite Z point(s)."
+                )
+        else:
+            values, masked = s11_to_admittance(entry.measurement.s11, z0_ohm=z0_ohm)
+            if masked > 0:
+                warnings.append(
+                    f"{entry.label}: masked {masked} short-circuit/non-finite Y point(s)."
+                )
+        raw_series.append(values)
+
+    unit = ""
+    y_scale_factor = 1.0
+    if quantity == "z":
+        unit = r"$\Omega$"
+    elif quantity == "y":
+        finite_mags = [
+            float(np.nanmax(np.abs(arr)))
+            for arr in raw_series
+            if np.any(np.isfinite(arr))
+        ]
+        peak_mag = max(finite_mags) if finite_mags else 0.0
+        if 0.0 < peak_mag < 0.1:
+            y_scale_factor = 1e3
+            unit = "mS"
+        else:
+            unit = "S"
 
     groups = {e.group for e in ordered if e.group}
     multiple_groups = len(groups) > 1
@@ -118,12 +205,9 @@ def plot_s11(
     all_x: list[np.ndarray] = []
     all_y: list[np.ndarray] = []
 
-    if view in ("re_im", "re", "im"):
-        ax.axhline(0.0, color="black", linestyle="--", linewidth=1.2, zorder=1)
-
-    for entry, color in zip(ordered, colors):
+    for entry, series, color in zip(ordered, raw_series, colors):
         freq_ghz = hz_to_ghz(entry.measurement.freq_hz)
-        components = s11_view_arrays(entry.measurement.s11, view)
+        components = quantity_view_arrays(series * y_scale_factor, view)
         legend_text = format_legend_label(
             entry.label,
             entry.group,
@@ -132,12 +216,18 @@ def plot_s11(
 
         all_x.append(freq_ghz)
         first_component = True
-        for y_vals in components.values():
+        for comp_name, y_vals in components.items():
             all_y.append(y_vals)
+            linestyle = (
+                "--"
+                if (quantity in ("z", "y") and view == "re_im" and comp_name == "Im")
+                else "-"
+            )
             ax.plot(
                 freq_ghz,
                 y_vals,
                 color=color,
+                linestyle=linestyle,
                 linewidth=1.2,
                 label=legend_text if first_component else "_nolegend_",
                 zorder=2,
@@ -146,6 +236,11 @@ def plot_s11(
 
     combined_x = np.concatenate(all_x)
     combined_y = np.concatenate(all_y)
+
+    if view in ("re_im", "re", "im") and (
+        quantity != "y" or has_non_positive(combined_y)
+    ):
+        ax.axhline(0.0, color="black", linestyle="--", linewidth=1.2, zorder=1)
 
     actual_x_scale = "linear"
     if x_scale == "log":
@@ -161,10 +256,15 @@ def plot_s11(
     else:
         ax.set_xscale("linear")
 
+    linthresh_y = (
+        1.0
+        if quantity == "z"
+        else (0.5 if (quantity == "y" and unit == "mS") else (1e-3 if quantity == "y" else 0.05))
+    )
     actual_y_scale = "linear"
     if y_scale == "log":
         if has_non_positive(combined_y):
-            ax.set_yscale("symlog", linthresh=0.05)
+            ax.set_yscale("symlog", linthresh=linthresh_y)
             actual_y_scale = "symlog"
             warnings.append(
                 "Y-axis data includes values <= 0; switched Y scale from log to symlog."
@@ -175,10 +275,15 @@ def plot_s11(
     else:
         ax.set_yscale("linear")
 
+    ylabel, base_title = _quantity_labels(
+        quantity,
+        view,
+        unit=unit,
+        z0_ohm=z0_ohm,
+    )
     ax.set_xlabel(r"$f$ [GHz]", fontfamily="serif")
-    ax.set_ylabel(_S11_VIEW_YLABELS[view], fontfamily="serif")
+    ax.set_ylabel(ylabel, fontfamily="serif")
 
-    base_title = _S11_VIEW_TITLES[view]
     if len(groups) == 1:
         only_group = next(iter(groups))
         ax.set_title(f"{base_title} — {only_group}", fontfamily="serif")
@@ -188,8 +293,9 @@ def plot_s11(
         ax.set_title(base_title, fontfamily="serif")
 
     ncol = 2 if len(ordered) >= 4 else 1
+    legend_loc = "upper left" if quantity == "y" else "upper right"
     legend = ax.legend(
-        loc="upper right",
+        loc=legend_loc,
         ncol=ncol,
         frameon=False,
         prop={"family": "serif", "size": 9},
@@ -199,3 +305,22 @@ def plot_s11(
 
     _apply_reference_axes_style(ax, x_scale=actual_x_scale, y_scale=actual_y_scale)
     return warnings
+
+
+def plot_s11(
+    ax: Axes,
+    entries: Sequence[MeasurementEntry],
+    *,
+    view: str = "re_im",
+    x_scale: str = "linear",
+    y_scale: str = "linear",
+) -> list[str]:
+    """Render S11 traces onto ``ax`` and return any scale/plot warning messages."""
+    return plot_frequency_quantity(
+        ax,
+        entries,
+        quantity="s11",
+        view=view,
+        x_scale=x_scale,
+        y_scale=y_scale,
+    )

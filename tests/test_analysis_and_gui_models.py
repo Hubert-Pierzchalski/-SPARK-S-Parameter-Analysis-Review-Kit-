@@ -86,5 +86,30 @@ def test_main_window_offscreen_smoke(tmp_path: Path) -> None:
         app.processEvents()
         assert window._axes.get_yscale() == "symlog"
         assert "symlog" in window._log_box.toPlainText()
+
+        # Switch back to linear and test Z and Y plotting with custom Z0.
+        lin_idx = window._combo_yscale.findData("linear")
+        window._combo_yscale.setCurrentIndex(lin_idx)
+        z_idx = window._combo_quantity.findData("z")
+        window._combo_quantity.setCurrentIndex(z_idx)
+        window._spin_z0.setValue(75.0)
+        app.processEvents()
+        assert "Omega" in window._axes.get_ylabel()
+        assert "75" in window._axes.get_title()
+        # Re(Z) solid, Im(Z) dashed (axhline at y=0 is line 0, then Re/Im pairs).
+        data_lines = [ln for ln in window._axes.get_lines() if ln.get_label() != "_nolegend_" or ln.get_linestyle() == "--"]
+        assert any(ln.get_linestyle() == "--" for ln in window._axes.get_lines()[1:])
+
+        y_idx = window._combo_quantity.findData("y")
+        window._combo_quantity.setCurrentIndex(y_idx)
+        app.processEvents()
+        assert "mS" in window._axes.get_ylabel()
+
+        # Verify all views render cleanly on Z and Y without label formatting errors.
+        for qty in ("s11", "z", "y"):
+            window._combo_quantity.setCurrentIndex(window._combo_quantity.findData(qty))
+            for view_key in ("re_im", "mag", "re", "im"):
+                window._combo_view.setCurrentIndex(window._combo_view.findData(view_key))
+                app.processEvents()
     finally:
         window.close()

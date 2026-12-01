@@ -16,6 +16,7 @@ from PySide6.QtGui import QAction, QBrush, QColor
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -34,7 +35,7 @@ from PySide6.QtWidgets import (
 
 from spark import __version__
 from spark.gui.models import MeasurementEntry, refresh_entries_metadata
-from spark.gui.plotting import plot_s11
+from spark.gui.plotting import plot_frequency_quantity
 from spark.io.vna_loader import Measurement, VnaLoadError, load_vna_file
 
 _COL_CHECK = 0
@@ -220,14 +221,34 @@ class MainWindow(QMainWindow):
         plot_layout.setContentsMargins(4, 0, 0, 0)
 
         controls_row = QHBoxLayout()
-        controls_row.addWidget(QLabel("Analysis:", self))
+        controls_row.addWidget(QLabel("Quantity:", self))
+        self._combo_quantity = QComboBox(self)
+        self._combo_quantity.addItem("S11", "s11")
+        self._combo_quantity.addItem("Impedance Z", "z")
+        self._combo_quantity.addItem("Admittance Y", "y")
+        self._combo_quantity.currentIndexChanged.connect(self._redraw_plot)
+        controls_row.addWidget(self._combo_quantity)
+
+        controls_row.addSpacing(8)
+        controls_row.addWidget(QLabel("View:", self))
         self._combo_view = QComboBox(self)
-        self._combo_view.addItem("S11 (Re & Im vs f)", "re_im")
-        self._combo_view.addItem("|S11| vs f", "mag")
-        self._combo_view.addItem("Re(S11) vs f", "re")
-        self._combo_view.addItem("Im(S11) vs f", "im")
+        self._combo_view.addItem("Re & Im vs f", "re_im")
+        self._combo_view.addItem("Magnitude vs f", "mag")
+        self._combo_view.addItem("Real vs f", "re")
+        self._combo_view.addItem("Imaginary vs f", "im")
         self._combo_view.currentIndexChanged.connect(self._redraw_plot)
         controls_row.addWidget(self._combo_view)
+
+        controls_row.addSpacing(8)
+        controls_row.addWidget(QLabel("Z0 [Ω]:", self))
+        self._spin_z0 = QDoubleSpinBox(self)
+        self._spin_z0.setDecimals(2)
+        self._spin_z0.setRange(0.01, 10000.0)
+        self._spin_z0.setSingleStep(5.0)
+        self._spin_z0.setValue(50.0)
+        self._spin_z0.setToolTip("Reference impedance Z0 in Ohms (must be > 0)")
+        self._spin_z0.valueChanged.connect(self._redraw_plot)
+        controls_row.addWidget(self._spin_z0)
 
         controls_row.addSpacing(12)
         controls_row.addWidget(QLabel("X scale:", self))
@@ -604,14 +625,18 @@ class MainWindow(QMainWindow):
 
     def _redraw_plot(self) -> None:
         visible_entries = [e for e in self._entries if e.visible]
+        quantity = str(self._combo_quantity.currentData() or "s11")
         view = str(self._combo_view.currentData() or "re_im")
+        z0_ohm = float(self._spin_z0.value())
         x_scale = str(self._combo_xscale.currentData() or "linear")
         y_scale = str(self._combo_yscale.currentData() or "linear")
 
-        warnings = plot_s11(
+        warnings = plot_frequency_quantity(
             self._axes,
             visible_entries,
+            quantity=quantity,
             view=view,
+            z0_ohm=z0_ohm,
             x_scale=x_scale,
             y_scale=y_scale,
         )
