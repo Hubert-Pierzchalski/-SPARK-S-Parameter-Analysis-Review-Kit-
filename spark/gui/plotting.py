@@ -5,7 +5,9 @@ from __future__ import annotations
 from typing import Sequence
 import matplotlib
 from matplotlib.axes import Axes
+from matplotlib.patches import Circle
 from matplotlib.ticker import AutoMinorLocator
+from matplotlib.transforms import Bbox
 import numpy as np
 
 from spark.analysis.impedance import (
@@ -15,7 +17,21 @@ from spark.analysis.impedance import (
     quantity_view_arrays,
     s11_to_admittance,
 )
-from spark.analysis.s11 import has_non_positive, hz_to_ghz
+from spark.analysis.s11 import (
+    has_non_positive,
+    hz_to_ghz,
+    normalized_impedance_to_gamma,
+    smith_reactance_circle,
+    smith_resistance_circle,
+)
+from spark.analysis.s21 import (
+    BANDWIDTH_DROP_DB,
+    DEFAULT_REFERENCE_POINTS,
+    low_frequency_reference_db,
+    minus_3db_level_db,
+    s21_magnitude_db,
+    validate_reference_points,
+)
 from spark.gui.models import MeasurementEntry
 from spark.io.filenames import format_legend_label
 
@@ -47,6 +63,21 @@ def assign_magma_colors(
         color_map[curr] if curr is not None else _FALLBACK_COLOR
         for curr in currents_ma
     ]
+
+
+def _reset_axes_state(ax: Axes) -> None:
+    """Undo state that ``Axes.clear()`` leaves behind after a previous plot.
+
+    The GUI reuses one Axes for every view, so each plot function calls this right after
+    ``ax.clear()``. It restores the automatic aspect ratio and the spines (hidden by the
+    Smith chart) and forgets stale data limits, which would otherwise widen the
+    autoscaled axes when an axhline is the first artist drawn.
+    """
+    ax.set_aspect("auto")
+    for spine in ax.spines.values():
+        spine.set_visible(True)
+    ax.dataLim.set(Bbox.null())
+    ax.ignore_existing_data_limits = True
 
 
 def _apply_reference_axes_style(ax: Axes, *, x_scale: str, y_scale: str) -> None:
@@ -252,6 +283,7 @@ def plot_frequency_quantity(
         raise ValueError(f"Unsupported view: {view!r}")
 
     ax.clear()
+    _reset_axes_state(ax)
     ordered = _sort_entries_for_plot(entries)
     if not ordered:
         ylabel, _ = _quantity_labels(quantity, view, unit="S", z0_ohm=z0_ohm)
@@ -469,6 +501,7 @@ def plot_s11(
         raise ValueError(f"Complex-plane plot supports 'z' or 'y', got {quantity!r}")
 
     ax.clear()
+    _reset_axes_state(ax)
     ordered = _sort_entries_for_plot(entries)
     symbol = "Z" if quantity == "z" else "Y"
     default_unit = r"$\Omega$" if quantity == "z" else "S"
@@ -599,4 +632,337 @@ def plot_s11(
     base_title = rf"${symbol}$ complex plane ({marker_key}, $Z_0 = {z0_ohm:g}\ \Omega$)"
     _apply_group_title(ax, base_title, groups)
     _apply_reference_axes_style(ax, x_scale=actual_x_scale, y_scale=actual_y_scale)
+    return warnings
+
+
+# ---------------------------------------------------------------------------
+# Story 7: Smith chart
+# ---------------------------------------------------------------------------
+
+_SMITH_R_VALUES = (0.2, 0.5, 1.0, 2.0, 5.0)
+_SMITH_X_VALUES = (0.2, 0.5, 1.0, 2.0, 5.0)
+_SMITH_GRID_COLOR = "0.6"
+
+
+def draw_smith_grid(ax: Axes) -> None:
+    """Draw an empty Smith chart: constant-resistance circles and constant-reactance arcs.
+
+    The chart is drawn in the reflection-coefficient plane (axes = Re/Im of S11), with
+    grid values normalised to Z0.
+    """
+    clip_circle = Circle((0.0, 0.0), 1.0, transform=ax.transData)
+
+    # Outer boundary (r = 0) and the real axis (x = 0).
+    ax.add_patch(
+        Circle((0.0, 0.0), 1.0, fill=False, edgecolor="black", linewidth=1.0, zorder=1)
+    )
+    ax.plot([-1.0, 1.0], [0.0, 0.0], color=_SMITH_GRID_COLOR, linewidth=0.6, zorder=0)
+
+    for r in _SMITH_R_VALUES:
+        center, radius = smith_resistance_circle(r)
+        ax.add_patch(
+            Circle(
+                (center.real, center.imag),
+                radius,
+                fill=False,
+                edgecolor=_SMITH_GRID_COLOR,
+                linewidth=0.6,
+                zorder=0,
+            )
+        )
+        gamma = normalized_impedance_to_gamma(complex(r, 0.0))
+        ax.annotate(
+            f"{r:g}",
+            xy=(gamma.real, 0.0),
+            xytext=(0, -3),
+            textcoords="offset points",
+            ha="center",
+            va="top",
+            fontsize=7,
+            fontfamily="serif",
+            color="0.35",
+        )
+
+    for x_value in _SMITH_X_VALUES:
+        for x in (x_value, -x_value):
+            center, radius = smith_reactance_circle(x)
+            arc = Circle(
+                (center.real, center.imag),
+                radius,
+                fill=False,
+                edgecolor=_SMITH_GRID_COLOR,
+                linewidth=0.6,
+                zorder=0,
+            )
+            ax.add_patch(arc)
+            arc.set_clip_path(clip_circle)
+
+            gamma = normalized_impedance_to_gamma(complex(0.0, x))
+            sign = "+" if x > 0 else "\u2212"
+            ax.text(
+                1.07 * gamma.real,
+                1.07 * gamma.imag,
+                f"{sign}j{abs(x):g}",
+                ha="center",
+                va="center",
+                fontsize=7,
+                fontfamily="serif",
+                color="0.35",
+            )
+
+
+def _draw_endpoint_markers(ax: Axes, curve, color) -> None:
+    """Mark the lowest (filled circle) and highest (open square) frequency of a trace."""
+    ax.plot(
+        [curve.start_re],
+        [curve.start_im],
+        color=color,
+        linestyle="none",
+        marker="o",
+        markersize=6.0,
+        markerfacecolor=color,
+        markeredgecolor="black",
+        markeredgewidth=0.7,
+        label="_nolegend_",
+        zorder=4,
+    )
+    ax.plot(
+        [curve.end_re],
+        [curve.end_im],
+        color=color,
+        linestyle="none",
+        marker="s",
+        markersize=6.0,
+        markerfacecolor="white",
+        markeredgecolor=color,
+        markeredgewidth=1.4,
+        label="_nolegend_",
+        zorder=4,
+    )
+
+
+def plot_smith_chart(
+    ax: Axes,
+    entries: Sequence[MeasurementEntry],
+    *,
+    z0_ohm: float = 50.0,
+) -> list[str]:
+    """Render S11 of every entry on a Smith chart and return warning messages.
+
+    Points with ``|S11| > 1`` lie outside the chart's unit circle; they are still drawn
+    (the view widens) and reported in the returned warnings.
+    """
+    ax.clear()
+    _reset_axes_state(ax)
+    warnings: list[str] = []
+    draw_smith_grid(ax)
+
+    ordered = _sort_entries_for_plot(entries)
+    groups = {e.group for e in ordered if e.group}
+    multiple_groups = len(groups) > 1
+    colors = assign_magma_colors([e.current_ma for e in ordered])
+
+    max_mag = 1.0
+    freq_ranges_ghz: list[tuple[float, float]] = []
+
+    for entry, color in zip(ordered, colors):
+        s11 = np.asarray(entry.measurement.s11, dtype=np.complex128)
+        curve = complex_plane_points(s11, entry.measurement.freq_hz)
+        if curve is None:
+            warnings.append(f"{entry.label}: no finite S11 points available for the Smith chart.")
+            continue
+
+        legend_text = format_legend_label(
+            entry.label,
+            entry.group,
+            multiple_groups=multiple_groups,
+        )
+        ax.plot(
+            curve.re,
+            curve.im,
+            color=color,
+            linestyle="-",
+            linewidth=1.1,
+            label=legend_text,
+            zorder=3,
+        )
+        _draw_endpoint_markers(ax, curve, color)
+        freq_ranges_ghz.append((curve.start_freq_hz * 1e-9, curve.end_freq_hz * 1e-9))
+
+        magnitudes = np.abs(s11[np.isfinite(s11)])
+        outside = int(np.count_nonzero(magnitudes > 1.0 + 1e-9))
+        if outside:
+            warnings.append(
+                f"{entry.label}: {outside} S11 point(s) lie outside the unit circle (|S11| > 1)."
+            )
+        max_mag = max(max_mag, float(magnitudes.max()))
+
+    limit = max(1.15, 1.05 * max_mag)
+    ax.set_xlim(-limit, limit)
+    ax.set_ylim(-limit, limit)
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+
+    if not freq_ranges_ghz:
+        title = rf"$S_{{11}}$ Smith chart (grid normalised to $Z_0 = {z0_ohm:g}\ \Omega$)"
+        if not ordered:
+            title = "No measurements selected"
+        ax.set_title(title, fontfamily="serif")
+        return warnings
+
+    first_start, first_end = freq_ranges_ghz[0]
+    same_range = all(
+        np.isclose(s, first_start, atol=1e-6) and np.isclose(e, first_end, atol=1e-6)
+        for s, e in freq_ranges_ghz[1:]
+    )
+    if same_range:
+        marker_key = rf"● {first_start:g} GHz, □ {first_end:g} GHz"
+    else:
+        marker_key = r"● $f_{\min}$, □ $f_{\max}$"
+    _apply_group_title(
+        ax,
+        rf"$S_{{11}}$ Smith chart ({marker_key}, $Z_0 = {z0_ohm:g}\ \Omega$)",
+        groups,
+    )
+    return warnings
+
+
+# ---------------------------------------------------------------------------
+# Story 8: S21 modulation response
+# ---------------------------------------------------------------------------
+
+
+def plot_s21(
+    ax: Axes,
+    entries: Sequence[MeasurementEntry],
+    *,
+    normalize: bool = False,
+    n_ref_points: int = DEFAULT_REFERENCE_POINTS,
+    x_scale: str = "linear",
+    y_scale: str = "linear",
+) -> list[str]:
+    """Render |S21| in dB versus frequency and mark the -3 dB level; return warnings.
+
+    * ``normalize=False``: raw |S21| in dB. Each trace gets a dotted line 3 dB below its
+      own low-frequency level.
+    * ``normalize=True``: every trace has its low-frequency level (mean dB of the
+      ``n_ref_points`` lowest frequencies) subtracted, so all start near 0 dB and a
+      single dashed line marks -3 dB.
+
+    The Y axis is always linear (the data is already in dB); a requested log Y scale is
+    ignored with a warning.
+    """
+    ax.clear()
+    _reset_axes_state(ax)
+    warnings: list[str] = []
+
+    ylabel = r"$|S_{21}|$ normalised [dB]" if normalize else r"$|S_{21}|$ [dB]"
+    ax.set_xlabel(r"$f$ [GHz]", fontfamily="serif")
+    ax.set_ylabel(ylabel, fontfamily="serif")
+
+    ordered = _sort_entries_for_plot(entries)
+    if not ordered:
+        ax.set_title("No measurements selected", fontfamily="serif")
+        _apply_reference_axes_style(ax, x_scale="linear", y_scale="linear")
+        return warnings
+
+    try:
+        n_ref = validate_reference_points(n_ref_points)
+    except ValueError:
+        warnings.append(
+            f"Invalid number of reference points ({n_ref_points!r}); "
+            f"using {DEFAULT_REFERENCE_POINTS}."
+        )
+        n_ref = DEFAULT_REFERENCE_POINTS
+    if y_scale == "log":
+        warnings.append("S21 is shown in dB, which is already logarithmic; Y scale setting ignored.")
+
+    groups = {e.group for e in ordered if e.group}
+    multiple_groups = len(groups) > 1
+    colors = assign_magma_colors([e.current_ma for e in ordered])
+
+    all_x: list[np.ndarray] = []
+    all_y: list[np.ndarray] = []
+
+    for entry, color in zip(ordered, colors):
+        freq_hz = entry.measurement.freq_hz
+        db, masked = s21_magnitude_db(entry.measurement.s21)
+        if masked:
+            warnings.append(f"{entry.label}: masked {masked} zero/non-finite |S21| point(s).")
+
+        reference = low_frequency_reference_db(db, freq_hz, n_ref)
+        if not np.isfinite(reference):
+            warnings.append(f"{entry.label}: no finite |S21| points; trace skipped.")
+            continue
+        if np.count_nonzero(np.isfinite(db)) < n_ref:
+            warnings.append(
+                f"{entry.label}: fewer than {n_ref} finite points; "
+                "all of them were used for the low-frequency level."
+            )
+
+        if normalize:
+            y_vals = db - reference
+        else:
+            y_vals = db
+            ax.axhline(
+                minus_3db_level_db(reference),
+                color=color,
+                linestyle=":",
+                linewidth=0.9,
+                alpha=0.8,
+                zorder=1,
+            )
+
+        freq_ghz = hz_to_ghz(freq_hz)
+        ax.plot(
+            freq_ghz,
+            y_vals,
+            color=color,
+            linestyle="-",
+            linewidth=1.2,
+            label=format_legend_label(entry.label, entry.group, multiple_groups=multiple_groups),
+            zorder=2,
+        )
+        all_x.append(freq_ghz)
+        all_y.append(y_vals)
+
+    if not all_x:
+        ax.set_title(r"$|S_{21}|$ (no finite points)", fontfamily="serif")
+        _apply_reference_axes_style(ax, x_scale="linear", y_scale="linear")
+        return warnings
+
+    if normalize:
+        level = -BANDWIDTH_DROP_DB
+        ax.axhline(level, color="black", linestyle="--", linewidth=1.2, zorder=1)
+        ax.annotate(
+            rf"${level:g}$ dB",
+            xy=(1.0, level),
+            xycoords=("axes fraction", "data"),
+            xytext=(-4, 3),
+            textcoords="offset points",
+            ha="right",
+            va="bottom",
+            fontsize=8,
+            fontfamily="serif",
+        )
+        base_title = r"$|S_{21}|$ normalised to low-frequency level (dashed: $-3$ dB)"
+    else:
+        base_title = r"$|S_{21}|$ (dotted: $-3$ dB below each low-frequency level)"
+
+    actual_x_scale, _, scale_warnings = _apply_axis_scales(
+        ax,
+        np.concatenate(all_x),
+        np.concatenate(all_y),
+        x_scale=x_scale,
+        y_scale="linear",
+        linthresh_x=0.1,
+        linthresh_y=1.0,
+    )
+    warnings.extend(scale_warnings)
+
+    _apply_group_title(ax, base_title, groups)
+    _apply_reference_axes_style(ax, x_scale=actual_x_scale, y_scale="linear")
     return warnings

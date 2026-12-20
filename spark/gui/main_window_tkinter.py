@@ -16,12 +16,28 @@ from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
 
 from spark import __version__
+from spark.analysis.s21 import DEFAULT_REFERENCE_POINTS
 from spark.gui.models import MeasurementEntry, refresh_entries_metadata
-from spark.gui.plotting import plot_complex_plane, plot_frequency_quantity
+from spark.gui.plotting import (
+    plot_complex_plane,
+    plot_frequency_quantity,
+    plot_s21,
+    plot_smith_chart,
+)
 from spark.io.vna_loader import Measurement, VnaLoadError, load_vna_file
 
 
 _SUPPORTED_EXTENSIONS = {".csv", ".txt"}
+
+# Display labels of the Quantity / View comboboxes (kept in one place so the handlers and
+# the redraw logic cannot drift apart).
+_QUANTITY_S11 = "S11"
+_QUANTITY_Z = "Impedance Z"
+_QUANTITY_Y = "Admittance Y"
+_QUANTITY_S21 = "S21 (dB)"
+_VIEW_RE_IM = "Re & Im vs f"
+_VIEW_COMPLEX = "Complex plane (Im vs Re)"
+_VIEW_SMITH = "Smith chart (S11)"
 _COLUMNS = ("plot", "label", "current", "temp", "group", "prefix", "suffix")
 _COLUMN_TITLES = {
     "plot": "Plot",
@@ -61,6 +77,8 @@ class MainWindow:
         self._xscale_var = tk.StringVar(value="linear")
         self._yscale_var = tk.StringVar(value="linear")
         self._include_suffix_var = tk.BooleanVar(value=False)
+        self._s21_norm_var = tk.BooleanVar(value=False)
+        self._s21_points_var = tk.StringVar(value=str(DEFAULT_REFERENCE_POINTS))
 
         self._build_menu()
         self._build_ui()
@@ -184,12 +202,15 @@ class MainWindow:
             ("Frequency response", "frequency"), ("Complex plane", "complex")
         ], self._on_plot_option_changed)
         self._add_combo(controls, "Quantity:", self._quantity_var, [
-            ("S11", "s11"), ("Impedance Z", "z"), ("Admittance Y", "y")
-        ], self._on_plot_option_changed)
-        self._add_combo(controls, "View:", self._view_var, [
-            ("Re & Im vs f", "re_im"), ("Magnitude vs f", "mag"),
-            ("Real vs f", "re"), ("Imaginary vs f", "im")
-        ], self._on_plot_option_changed)
+            (_QUANTITY_S11, "s11"), (_QUANTITY_Z, "z"), (_QUANTITY_Y, "y"),
+            (_QUANTITY_S21, "s21"),
+        ], self._on_quantity_changed)
+        self._view_combo = self._add_combo(controls, "View:", self._view_var, [
+            (_VIEW_RE_IM, "re_im"), ("Magnitude vs f", "mag"),
+            ("Real vs f", "re"), ("Imaginary vs f", "im"),
+            (_VIEW_COMPLEX, "complex_plane"),
+            (_VIEW_SMITH, "smith"),
+        ], self._on_view_changed, width=22)
 
         ttk.Label(controls, text="Z0 [Ω]:").pack(side=tk.LEFT, padx=(8, 2))
         z0_spin = ttk.Spinbox(
@@ -206,6 +227,25 @@ class MainWindow:
         self._add_combo(controls, "Y scale:", self._yscale_var, [
             ("Linear", "linear"), ("Log", "log")
         ], self._on_plot_option_changed)
+
+        # S21 options (only active while Quantity = "S21 (dB)").
+        s21_controls = ttk.Frame(plot_container)
+        s21_controls.pack(fill=tk.X, pady=(0, 4))
+        self._s21_norm_check = ttk.Checkbutton(
+            s21_controls,
+            text="Normalise S21 to low-frequency level",
+            variable=self._s21_norm_var,
+            command=self._on_plot_option_changed,
+        )
+        self._s21_norm_check.pack(side=tk.LEFT, padx=(8, 8))
+        ttk.Label(s21_controls, text="Reference points N:").pack(side=tk.LEFT, padx=(0, 2))
+        self._s21_points_spin = ttk.Spinbox(
+            s21_controls, from_=1, to=1000, increment=1,
+            textvariable=self._s21_points_var, width=6, command=self._on_plot_option_changed,
+        )
+        self._s21_points_spin.pack(side=tk.LEFT)
+        self._s21_points_spin.bind("<Return>", self._on_plot_option_changed)
+        self._s21_points_spin.bind("<FocusOut>", self._on_plot_option_changed)
 
         self._figure = Figure(figsize=(7.5, 5.2), dpi=100)
         self._axes = self._figure.add_subplot(111)
@@ -273,7 +313,8 @@ class MainWindow:
         variable: tk.StringVar,
         choices: list[tuple[str, str]],
         callback,
-    ) -> None:
+        width: int = 12,
+    ) -> ttk.Combobox:
         ttk.Label(parent, text=label).pack(side=tk.LEFT, padx=(8, 2))
 
         display_to_value = {name: value for name, value in choices}
@@ -299,6 +340,7 @@ class MainWindow:
 
         combo.bind("<<ComboboxSelected>>", on_selected)
         combo.pack(side=tk.LEFT)
+        return combo
 
     def log_message(self, message: str, *, level: str = "INFO") -> None:
         stamp = datetime.now().strftime("%H:%M:%S")
@@ -589,14 +631,67 @@ class MainWindow:
     # ------------------------------------------------------------------
     # Plot and legend
     # ------------------------------------------------------------------
+    def _on_quantity_changed(self) -> None:
+        quantity = self._quantity_var.get()
+        view = self._view_var.get()
+        if quantity == _QUANTITY_S11 and view == _VIEW_COMPLEX:
+            self._view_var.set(_VIEW_RE_IM)
+            self.log_message("Switched View to Re & Im vs f for S11.")
+        elif quantity in (_QUANTITY_Z, _QUANTITY_Y) and view == _VIEW_SMITH:
+            self._view_var.set(_VIEW_RE_IM)
+            self.log_message("Switched View to Re & Im vs f (the Smith chart shows S11).")
+        self._redraw_plot()
+
+    def _on_view_changed(self) -> None:
+        quantity = self._quantity_var.get()
+        view = self._view_var.get()
+        if view == _VIEW_COMPLEX and quantity == _QUANTITY_S11:
+            self._quantity_var.set(_QUANTITY_Z)
+            self.log_message("Switched Quantity to Impedance Z for Complex plane view.")
+        elif view == _VIEW_SMITH and quantity != _QUANTITY_S11:
+            self._quantity_var.set(_QUANTITY_S11)
+            self.log_message("Switched Quantity to S11 for the Smith chart.")
+        self._redraw_plot()
+
     def _on_plot_option_changed(self, _event: tk.Event | None = None) -> None:
         self._redraw_plot()
 
-    def _redraw_plot(self) -> None:
-        visible_entries = [entry for entry in self._entries if entry.visible]
-        quantity = self._quantity_var.get()
-        plot_mode = self._plot_mode_var.get()
+    def _update_control_states(self) -> None:
+        """Enable only the controls that matter for the selected quantity."""
+        is_s21 = self._quantity_var.get() == _QUANTITY_S21
+        self._view_combo.configure(state="disabled" if is_s21 else "readonly")
+        s21_state = "normal" if is_s21 else "disabled"
+        self._s21_norm_check.configure(state=s21_state)
+        self._s21_points_spin.configure(state=s21_state)
 
+    def _read_s21_reference_points(self) -> int:
+        """Parse N from the spin box; fall back to the default on invalid text."""
+        text = self._s21_points_var.get().strip()
+        try:
+            value = float(text)
+            if value < 1 or value != int(value):
+                raise ValueError
+        except ValueError:
+            self.log_message(
+                f"Reference points N must be a whole number >= 1 (got '{text}'); "
+                f"using {DEFAULT_REFERENCE_POINTS}.",
+                level="WARN",
+            )
+            self._s21_points_var.set(str(DEFAULT_REFERENCE_POINTS))
+            return DEFAULT_REFERENCE_POINTS
+        return int(value)
+
+    def _redraw_plot(self) -> None:
+        self._update_control_states()
+        visible_entries = [entry for entry in self._entries if entry.visible]
+        quantity = {
+            _QUANTITY_S11: "s11", _QUANTITY_Z: "z", _QUANTITY_Y: "y", _QUANTITY_S21: "s21",
+        }.get(self._quantity_var.get(), "s11")
+        view = {
+            _VIEW_RE_IM: "re_im", "Magnitude vs f": "mag",
+            "Real vs f": "re", "Imaginary vs f": "im",
+            _VIEW_COMPLEX: "complex_plane", _VIEW_SMITH: "smith",
+        }.get(self._view_var.get(), "re_im")
         try:
             z0_ohm = float(self._z0_var.get())
             if z0_ohm <= 0:
@@ -606,7 +701,23 @@ class MainWindow:
             self._z0_var.set("50.0")
             z0_ohm = 50.0
 
-        if plot_mode == "complex":
+        x_scale = self._xscale_var.get().lower()
+        y_scale = self._yscale_var.get().lower()
+        if quantity == "s21":
+            warnings = plot_s21(
+                self._axes,
+                visible_entries,
+                normalize=bool(self._s21_norm_var.get()),
+                n_ref_points=self._read_s21_reference_points(),
+                x_scale=x_scale,
+                y_scale=y_scale,
+            )
+        elif view == "smith":
+            warnings = plot_smith_chart(self._axes, visible_entries, z0_ohm=z0_ohm)
+        elif view == "complex_plane":
+            if quantity == "s11":
+                quantity = "z"
+                self._quantity_var.set(_QUANTITY_Z)
             warnings = plot_complex_plane(
                 self._axes,
                 visible_entries,
