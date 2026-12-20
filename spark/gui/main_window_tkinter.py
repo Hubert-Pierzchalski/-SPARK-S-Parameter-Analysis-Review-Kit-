@@ -17,7 +17,7 @@ from matplotlib.figure import Figure
 
 from spark import __version__
 from spark.gui.models import MeasurementEntry, refresh_entries_metadata
-from spark.gui.plotting import plot_frequency_quantity
+from spark.gui.plotting import plot_complex_plane, plot_frequency_quantity
 from spark.io.vna_loader import Measurement, VnaLoadError, load_vna_file
 
 
@@ -55,6 +55,7 @@ class MainWindow:
         self._editing_item: str | None = None
 
         self._quantity_var = tk.StringVar(value="s11")
+        self._plot_mode_var = tk.StringVar(value="frequency")
         self._view_var = tk.StringVar(value="re_im")
         self._z0_var = tk.StringVar(value="50.0")
         self._xscale_var = tk.StringVar(value="linear")
@@ -179,6 +180,9 @@ class MainWindow:
         controls = ttk.Frame(plot_container)
         controls.pack(fill=tk.X, pady=(0, 4))
 
+        self._add_combo(controls, "Plot:", self._plot_mode_var, [
+            ("Frequency response", "frequency"), ("Complex plane", "complex")
+        ], self._on_plot_option_changed)
         self._add_combo(controls, "Quantity:", self._quantity_var, [
             ("S11", "s11"), ("Impedance Z", "z"), ("Admittance Y", "y")
         ], self._on_plot_option_changed)
@@ -271,16 +275,29 @@ class MainWindow:
         callback,
     ) -> None:
         ttk.Label(parent, text=label).pack(side=tk.LEFT, padx=(8, 2))
-        combo = ttk.Combobox(
-            parent, textvariable=variable, values=[value for _name, value in choices],
-            state="readonly", width=12
-        )
-        # Display labels while retaining the selected data value.
+
         display_to_value = {name: value for name, value in choices}
         value_to_display = {value: name for name, value in choices}
-        combo.configure(values=list(display_to_value))
-        variable.set(value_to_display.get(variable.get(), choices[0][0]))
-        combo.bind("<<ComboboxSelected>>", lambda _event: callback())
+        display_var = tk.StringVar(
+            master=parent,
+            value=value_to_display.get(variable.get(), choices[0][0]),
+        )
+
+        combo = ttk.Combobox(
+            parent,
+            textvariable=display_var,
+            values=list(display_to_value),
+            state="readonly",
+            width=16,
+        )
+
+        def on_selected(_event=None) -> None:
+            # Keep the application state in its canonical internal form
+            # (e.g. "s11"), while showing a human-readable label in the UI.
+            variable.set(display_to_value[display_var.get()])
+            callback()
+
+        combo.bind("<<ComboboxSelected>>", on_selected)
         combo.pack(side=tk.LEFT)
 
     def log_message(self, message: str, *, level: str = "INFO") -> None:
@@ -577,13 +594,9 @@ class MainWindow:
 
     def _redraw_plot(self) -> None:
         visible_entries = [entry for entry in self._entries if entry.visible]
-        quantity = {
-            "S11": "s11", "Impedance Z": "z", "Admittance Y": "y"
-        }.get(self._quantity_var.get(), "s11")
-        view = {
-            "Re & Im vs f": "re_im", "Magnitude vs f": "mag",
-            "Real vs f": "re", "Imaginary vs f": "im"
-        }.get(self._view_var.get(), "re_im")
+        quantity = self._quantity_var.get()
+        plot_mode = self._plot_mode_var.get()
+
         try:
             z0_ohm = float(self._z0_var.get())
             if z0_ohm <= 0:
@@ -593,15 +606,25 @@ class MainWindow:
             self._z0_var.set("50.0")
             z0_ohm = 50.0
 
-        warnings = plot_frequency_quantity(
-            self._axes,
-            visible_entries,
-            quantity=quantity,
-            view=view,
-            z0_ohm=z0_ohm,
-            x_scale=self._xscale_var.get().lower(),
-            y_scale=self._yscale_var.get().lower(),
-        )
+        if plot_mode == "complex":
+            warnings = plot_complex_plane(
+                self._axes,
+                visible_entries,
+                quantity=quantity,
+                z0_ohm=z0_ohm,
+            )
+        else:
+            view = self._view_var.get()
+            warnings = plot_frequency_quantity(
+                self._axes,
+                visible_entries,
+                quantity=quantity,
+                view=view,
+                z0_ohm=z0_ohm,
+                x_scale=self._xscale_var.get().lower(),
+                y_scale=self._yscale_var.get().lower(),
+            )
+
         for warning in warnings:
             self.log_message(warning, level="WARN")
         self._refresh_legend()
