@@ -30,7 +30,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSplitter,
     QScrollArea,
-    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -38,14 +37,8 @@ from PySide6.QtWidgets import (
 )
 
 from spark import __version__
-from spark.analysis.s21 import DEFAULT_REFERENCE_POINTS
 from spark.gui.models import MeasurementEntry, refresh_entries_metadata
-from spark.gui.plotting import (
-    plot_complex_plane,
-    plot_frequency_quantity,
-    plot_s21,
-    plot_smith_chart,
-)
+from spark.gui.plotting import plot_frequency_quantity
 from spark.io.vna_loader import Measurement, VnaLoadError, load_vna_file
 
 _COL_CHECK = 0
@@ -236,8 +229,7 @@ class MainWindow(QMainWindow):
         self._combo_quantity.addItem("S11", "s11")
         self._combo_quantity.addItem("Impedance Z", "z")
         self._combo_quantity.addItem("Admittance Y", "y")
-        self._combo_quantity.addItem("S21 (dB)", "s21")
-        self._combo_quantity.currentIndexChanged.connect(self._on_quantity_changed)
+        self._combo_quantity.currentIndexChanged.connect(self._redraw_plot)
         controls_row.addWidget(self._combo_quantity)
 
         controls_row.addSpacing(8)
@@ -247,9 +239,7 @@ class MainWindow(QMainWindow):
         self._combo_view.addItem("Magnitude vs f", "mag")
         self._combo_view.addItem("Real vs f", "re")
         self._combo_view.addItem("Imaginary vs f", "im")
-        self._combo_view.addItem("Complex plane (Im vs Re)", "complex_plane")
-        self._combo_view.addItem("Smith chart (S11)", "smith")
-        self._combo_view.currentIndexChanged.connect(self._on_view_changed)
+        self._combo_view.currentIndexChanged.connect(self._redraw_plot)
         controls_row.addWidget(self._combo_view)
 
         controls_row.addSpacing(8)
@@ -281,24 +271,6 @@ class MainWindow(QMainWindow):
 
         controls_row.addStretch(1)
         plot_layout.addLayout(controls_row)
-
-        # S21 options (only active while Quantity = "S21 (dB)").
-        s21_row = QHBoxLayout()
-        self._chk_s21_norm = QCheckBox("Normalise S21 to low-frequency level", self)
-        self._chk_s21_norm.toggled.connect(self._redraw_plot)
-        s21_row.addWidget(self._chk_s21_norm)
-        s21_row.addSpacing(8)
-        s21_row.addWidget(QLabel("Reference points N:", self))
-        self._spin_s21_points = QSpinBox(self)
-        self._spin_s21_points.setRange(1, 1000)
-        self._spin_s21_points.setValue(DEFAULT_REFERENCE_POINTS)
-        self._spin_s21_points.setToolTip(
-            "Number of lowest-frequency points averaged to get the 0 dB reference level"
-        )
-        self._spin_s21_points.valueChanged.connect(self._redraw_plot)
-        s21_row.addWidget(self._spin_s21_points)
-        s21_row.addStretch(1)
-        plot_layout.addLayout(s21_row)
 
         self._figure = Figure(figsize=(7.5, 5.2), dpi=100)
         self._axes = self._figure.add_subplot(111)
@@ -697,43 +669,7 @@ class MainWindow(QMainWindow):
         self._redraw_plot()
         self.log_message("Cleared all loaded measurements.")
 
-    def _set_combo_data(self, combo: QComboBox, data: str) -> None:
-        """Select a combobox entry by its data value without triggering its signal."""
-        combo.blockSignals(True)
-        combo.setCurrentIndex(combo.findData(data))
-        combo.blockSignals(False)
-
-    def _on_quantity_changed(self) -> None:
-        quantity = self._combo_quantity.currentData()
-        view = self._combo_view.currentData()
-        if quantity == "s11" and view == "complex_plane":
-            self._set_combo_data(self._combo_view, "re_im")
-            self.log_message("Switched View to Re & Im vs f for S11.")
-        elif quantity in ("z", "y") and view == "smith":
-            self._set_combo_data(self._combo_view, "re_im")
-            self.log_message("Switched View to Re & Im vs f (the Smith chart shows S11).")
-        self._redraw_plot()
-
-    def _on_view_changed(self) -> None:
-        quantity = self._combo_quantity.currentData()
-        view = self._combo_view.currentData()
-        if view == "complex_plane" and quantity == "s11":
-            self._set_combo_data(self._combo_quantity, "z")
-            self.log_message("Switched Quantity to Impedance Z for Complex plane view.")
-        elif view == "smith" and quantity != "s11":
-            self._set_combo_data(self._combo_quantity, "s11")
-            self.log_message("Switched Quantity to S11 for the Smith chart.")
-        self._redraw_plot()
-
-    def _update_control_states(self) -> None:
-        """Enable only the controls that matter for the selected quantity."""
-        is_s21 = self._combo_quantity.currentData() == "s21"
-        self._combo_view.setEnabled(not is_s21)
-        self._chk_s21_norm.setEnabled(is_s21)
-        self._spin_s21_points.setEnabled(is_s21)
-
     def _redraw_plot(self) -> None:
-        self._update_control_states()
         visible_entries = [e for e in self._entries if e.visible]
         quantity = str(self._combo_quantity.currentData() or "s11")
         view = str(self._combo_view.currentData() or "re_im")
@@ -741,41 +677,15 @@ class MainWindow(QMainWindow):
         x_scale = str(self._combo_xscale.currentData() or "linear")
         y_scale = str(self._combo_yscale.currentData() or "linear")
 
-        if quantity == "s21":
-            warnings = plot_s21(
-                self._axes,
-                visible_entries,
-                normalize=self._chk_s21_norm.isChecked(),
-                n_ref_points=self._spin_s21_points.value(),
-                x_scale=x_scale,
-                y_scale=y_scale,
-            )
-        elif view == "smith":
-            warnings = plot_smith_chart(self._axes, visible_entries, z0_ohm=z0_ohm)
-        elif view == "complex_plane":
-            if quantity == "s11":
-                quantity = "z"
-                self._combo_quantity.blockSignals(True)
-                self._combo_quantity.setCurrentIndex(self._combo_quantity.findData("z"))
-                self._combo_quantity.blockSignals(False)
-            warnings = plot_complex_plane(
-                self._axes,
-                visible_entries,
-                quantity=quantity,
-                z0_ohm=z0_ohm,
-                x_scale=x_scale,
-                y_scale=y_scale,
-            )
-        else:
-            warnings = plot_frequency_quantity(
-                self._axes,
-                visible_entries,
-                quantity=quantity,
-                view=view,
-                z0_ohm=z0_ohm,
-                x_scale=x_scale,
-                y_scale=y_scale,
-            )
+        warnings = plot_frequency_quantity(
+            self._axes,
+            visible_entries,
+            quantity=quantity,
+            view=view,
+            z0_ohm=z0_ohm,
+            x_scale=x_scale,
+            y_scale=y_scale,
+        )
         for msg in warnings:
             self.log_message(msg, level="WARN")
 
