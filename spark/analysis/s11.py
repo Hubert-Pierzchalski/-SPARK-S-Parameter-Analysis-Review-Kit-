@@ -34,3 +34,32 @@ def has_non_positive(values: np.ndarray) -> bool:
     arr = np.asarray(values, dtype=np.float64)
     finite = arr[np.isfinite(arr)]
     return bool(finite.size > 0 and np.any(finite <= 0.0))
+
+
+# ---------------------------------------------------------------------------
+# Smith chart geometry (Story 7). Everything is expressed in the reflection
+# coefficient plane Gamma = (z - 1) / (z + 1), with z = Z / Z0 the normalised impedance.
+# ---------------------------------------------------------------------------
+
+
+def normalized_impedance_to_gamma(z_norm: complex) -> complex:
+    """Map a normalised impedance ``z = Z / Z0`` to the reflection coefficient Gamma."""
+    z = complex(z_norm)
+    return (z - 1.0) / (z + 1.0)
+
+
+def smith_resistance_circle(r: float) -> tuple[complex, float]:
+    """Return ``(center, radius)`` of the constant-resistance circle ``Re(z) = r`` (r >= 0)."""
+    if not np.isfinite(r) or r < 0.0:
+        raise ValueError(f"Normalised resistance must be finite and >= 0, got {r!r}.")
+    return complex(r / (1.0 + r), 0.0), 1.0 / (1.0 + r)
+
+
+def smith_reactance_circle(x: float) -> tuple[complex, float]:
+    """Return ``(center, radius)`` of the constant-reactance circle ``Im(z) = x`` (x != 0).
+
+    Only the part of this circle inside the unit circle belongs to the Smith chart.
+    """
+    if not np.isfinite(x) or x == 0.0:
+        raise ValueError(f"Normalised reactance must be finite and non-zero, got {x!r}.")
+    return complex(1.0, 1.0 / x), 1.0 / abs(x)
