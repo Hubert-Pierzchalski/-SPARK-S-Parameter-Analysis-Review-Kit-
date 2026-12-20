@@ -13,8 +13,12 @@ from spark.analysis.s11 import (
     hz_to_ghz,
     s11_view_arrays,
 )
+from spark.analysis.s21 import REFERENCE_POINTS, low_frequency_level_db, s21_db
 
 __all__ = [
+    "REFERENCE_POINTS",
+    "low_frequency_level_db",
+    "s21_db",
     "calculate_admittance",
     "calculate_impedance",
     "complex_view_arrays",

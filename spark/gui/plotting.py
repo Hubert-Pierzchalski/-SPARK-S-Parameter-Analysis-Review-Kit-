@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Sequence
 import matplotlib
 from matplotlib.axes import Axes
+from matplotlib.patches import Circle
 from matplotlib.ticker import AutoMinorLocator
 import numpy as np
 
@@ -14,6 +15,7 @@ from spark.analysis.impedance import (
     s11_to_admittance,
 )
 from spark.analysis.s11 import has_non_positive, hz_to_ghz
+from spark.analysis.s21 import low_frequency_level_db, s21_db
 from spark.gui.models import MeasurementEntry
 from spark.io.filenames import format_legend_label
 
@@ -313,3 +315,153 @@ def plot_s11(
         x_scale=x_scale,
         y_scale=y_scale,
     )
+
+
+# ---------------------------------------------------------------------------
+# Stories 6-8: complex plane, Smith chart and S21 response.
+# ---------------------------------------------------------------------------
+
+
+def _prepare(ax: Axes, entries: Sequence[MeasurementEntry]):
+    """Clear ``ax``; return sorted entries, their colours, legend labels and group names."""
+    ax.clear()
+    ordered = _sort_entries_for_plot(entries)
+    colors = assign_magma_colors([e.current_ma for e in ordered])
+    groups = {e.group for e in ordered if e.group}
+    labels = [
+        format_legend_label(e.label, e.group, multiple_groups=len(groups) > 1)
+        for e in ordered
+    ]
+    return ordered, colors, labels, groups
+
+
+def _set_title(ax: Axes, base_title: str, groups: set[str], has_data: bool) -> None:
+    """Title with the group name (or a hint when nothing is selected)."""
+    if not has_data:
+        title = "No measurements selected"
+    elif len(groups) == 1:
+        title = f"{base_title} — {next(iter(groups))}"
+    elif groups:
+        title = f"{base_title} (multiple groups)"
+    else:
+        title = base_title
+    ax.set_title(title, fontfamily="serif")
+
+
+def plot_complex_plane(
+    ax: Axes,
+    entries: Sequence[MeasurementEntry],
+    *,
+    quantity: str = "z",
+    z0_ohm: float = 50.0,
+) -> list[str]:
+    """Story 6: plot Im vs Re of S11, Z or Y, one curve per measurement."""
+    if quantity not in _VALID_QUANTITIES:
+        raise ValueError(f"Unsupported quantity: {quantity!r}")
+    ordered, colors, labels, groups = _prepare(ax, entries)
+    warnings: list[str] = []
+
+    series = []
+    for entry in ordered:
+        if quantity == "s11":
+            values, masked = entry.measurement.s11, 0
+        elif quantity == "z":
+            values, masked = calculate_impedance(entry.measurement.s11, z0_ohm=z0_ohm)
+        else:
+            values, masked = s11_to_admittance(entry.measurement.s11, z0_ohm=z0_ohm)
+        if masked:
+            warnings.append(f"{entry.label}: masked {masked} non-finite point(s).")
+        series.append(values)
+
+    symbol, unit, scale = {"s11": ("S_{11}", "", 1.0), "z": ("Z", r" [$\Omega$]", 1.0)}.get(
+        quantity, ("Y", " [S]", 1.0)
+    )
+    if quantity == "y" and series and np.nanmax([np.nanmax(np.abs(v)) for v in series]) < 0.1:
+        unit, scale = " [mS]", 1e3
+
+    for values, color, label in zip(series, colors, labels):
+        values = values * scale
+        ax.plot(values.real, values.imag, ".-", color=color, linewidth=0.8,
+                markersize=3, label=label, zorder=2)
+    ax.axhline(0.0, color="black", linestyle="--", linewidth=1.0, zorder=1)
+
+    ax.set_xlabel(rf"$\mathrm{{Re}}({symbol})${unit}", fontfamily="serif")
+    ax.set_ylabel(rf"$\mathrm{{Im}}({symbol})${unit}", fontfamily="serif")
+    _set_title(ax, rf"${symbol}$ in the complex plane", groups, bool(ordered))
+    _apply_reference_axes_style(ax, x_scale="linear", y_scale="linear")
+    return warnings
+
+
+_SMITH_VALUES = (0.2, 0.5, 1.0, 2.0, 5.0)
+_GRID = {"fill": False, "color": "0.75", "linewidth": 0.6, "zorder": 0}
+
+
+def draw_smith_grid(ax: Axes) -> None:
+    """Draw the unit circle with constant-resistance and constant-reactance circles."""
+    edge = Circle((0, 0), 1.0, fill=False, color="black", linewidth=1.0)
+    ax.add_patch(edge)
+    ax.plot([-1, 1], [0, 0], color="0.75", linewidth=0.6, zorder=0)
+    for v in _SMITH_VALUES:
+        # Constant resistance r: centre (r/(1+r), 0), radius 1/(1+r).
+        ax.add_patch(Circle((v / (1 + v), 0), 1 / (1 + v), **_GRID))
+        ax.text((v - 1) / (v + 1), 0.02, f"{v:g}", fontsize=7, color="0.4")
+        # Constant reactance +-x: centre (1, +-1/x), radius 1/x, clipped to the chart.
+        for x in (v, -v):
+            arc = ax.add_patch(Circle((1, 1 / x), 1 / v, **_GRID))
+            arc.set_clip_path(edge)
+            gamma = (1j * x - 1) / (1j * x + 1)
+            ax.text(gamma.real * 1.07, gamma.imag * 1.07, f"{x:+g}j", fontsize=7,
+                    color="0.4", ha="center", va="center")
+    ax.set_aspect("equal")
+    ax.set_xlim(-1.15, 1.15)
+    ax.set_ylim(-1.15, 1.15)
+    ax.axis("off")
+
+
+def plot_smith_chart(ax: Axes, entries: Sequence[MeasurementEntry]) -> list[str]:
+    """Story 7: plot S11 (the reflection coefficient) on a Smith chart."""
+    ordered, colors, labels, groups = _prepare(ax, entries)
+    draw_smith_grid(ax)
+    for entry, color, label in zip(ordered, colors, labels):
+        s11 = entry.measurement.s11
+        ax.plot(s11.real, s11.imag, color=color, linewidth=1.2, label=label, zorder=2)
+    _set_title(ax, r"$S_{11}$ on the Smith chart", groups, bool(ordered))
+    return []
+
+
+def plot_s21(
+    ax: Axes,
+    entries: Sequence[MeasurementEntry],
+    *,
+    normalize: bool = False,
+    x_scale: str = "linear",
+) -> list[str]:
+    """Story 8: plot |S21| in dB versus frequency and mark the -3 dB level.
+
+    With ``normalize`` every curve is shifted so its low-frequency level is 0 dB and a
+    single dashed line marks -3 dB. Without it, a dotted line in each curve's colour
+    marks 3 dB below that curve's own low-frequency level.
+    """
+    ordered, colors, labels, groups = _prepare(ax, entries)
+    for entry, color, label in zip(ordered, colors, labels):
+        freq_hz = entry.measurement.freq_hz
+        db = s21_db(entry.measurement.s21)
+        level = low_frequency_level_db(db, freq_hz)
+        if normalize:
+            db = db - level
+        else:
+            ax.axhline(level - 3.0, color=color, linestyle=":", linewidth=1.0, zorder=1)
+        ax.plot(hz_to_ghz(freq_hz), db, color=color, linewidth=1.2, label=label, zorder=2)
+
+    if normalize and ordered:
+        ax.axhline(-3.0, color="black", linestyle="--", linewidth=1.2, zorder=1)
+        ax.annotate("−3 dB", xy=(1.0, -3.0), xycoords=("axes fraction", "data"),
+                    xytext=(-4, 4), textcoords="offset points", ha="right", fontsize=8)
+
+    ax.set_xscale(x_scale)
+    ax.set_xlabel(r"$f$ [GHz]", fontfamily="serif")
+    ax.set_ylabel(r"$|S_{21}|$ [dB]" + (" (normalised)" if normalize else ""),
+                  fontfamily="serif")
+    _set_title(ax, r"$|S_{21}|$ modulation response", groups, bool(ordered))
+    _apply_reference_axes_style(ax, x_scale=x_scale, y_scale="linear")
+    return []

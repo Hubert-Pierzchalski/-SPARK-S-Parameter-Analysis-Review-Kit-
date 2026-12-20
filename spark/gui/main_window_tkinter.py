@@ -17,7 +17,12 @@ from matplotlib.figure import Figure
 
 from spark import __version__
 from spark.gui.models import MeasurementEntry, refresh_entries_metadata
-from spark.gui.plotting import plot_frequency_quantity
+from spark.gui.plotting import (
+    plot_complex_plane,
+    plot_frequency_quantity,
+    plot_s21,
+    plot_smith_chart,
+)
 from spark.io.vna_loader import Measurement, VnaLoadError, load_vna_file
 
 
@@ -60,6 +65,7 @@ class MainWindow:
         self._xscale_var = tk.StringVar(value="linear")
         self._yscale_var = tk.StringVar(value="linear")
         self._include_suffix_var = tk.BooleanVar(value=False)
+        self._s21_normalize_var = tk.BooleanVar(value=False)
 
         self._build_menu()
         self._build_ui()
@@ -180,11 +186,12 @@ class MainWindow:
         controls.pack(fill=tk.X, pady=(0, 4))
 
         self._add_combo(controls, "Quantity:", self._quantity_var, [
-            ("S11", "s11"), ("Impedance Z", "z"), ("Admittance Y", "y")
+            ("S11", "s11"), ("Impedance Z", "z"), ("Admittance Y", "y"), ("S21 (dB)", "s21")
         ], self._on_plot_option_changed)
         self._add_combo(controls, "View:", self._view_var, [
             ("Re & Im vs f", "re_im"), ("Magnitude vs f", "mag"),
-            ("Real vs f", "re"), ("Imaginary vs f", "im")
+            ("Real vs f", "re"), ("Imaginary vs f", "im"),
+            ("Complex plane", "complex"), ("Smith chart (S11)", "smith")
         ], self._on_plot_option_changed)
 
         ttk.Label(controls, text="Z0 [Ω]:").pack(side=tk.LEFT, padx=(8, 2))
@@ -202,6 +209,10 @@ class MainWindow:
         self._add_combo(controls, "Y scale:", self._yscale_var, [
             ("Linear", "linear"), ("Log", "log")
         ], self._on_plot_option_changed)
+        ttk.Checkbutton(
+            controls, text="Normalise S21", variable=self._s21_normalize_var,
+            command=self._on_plot_option_changed,
+        ).pack(side=tk.LEFT, padx=(8, 0))
 
         self._figure = Figure(figsize=(7.5, 5.2), dpi=100)
         self._axes = self._figure.add_subplot(111)
@@ -273,7 +284,7 @@ class MainWindow:
         ttk.Label(parent, text=label).pack(side=tk.LEFT, padx=(8, 2))
         combo = ttk.Combobox(
             parent, textvariable=variable, values=[value for _name, value in choices],
-            state="readonly", width=12
+            state="readonly", width=16
         )
         # Display labels while retaining the selected data value.
         display_to_value = {name: value for name, value in choices}
@@ -578,11 +589,12 @@ class MainWindow:
     def _redraw_plot(self) -> None:
         visible_entries = [entry for entry in self._entries if entry.visible]
         quantity = {
-            "S11": "s11", "Impedance Z": "z", "Admittance Y": "y"
+            "S11": "s11", "Impedance Z": "z", "Admittance Y": "y", "S21 (dB)": "s21"
         }.get(self._quantity_var.get(), "s11")
         view = {
             "Re & Im vs f": "re_im", "Magnitude vs f": "mag",
-            "Real vs f": "re", "Imaginary vs f": "im"
+            "Real vs f": "re", "Imaginary vs f": "im",
+            "Complex plane": "complex", "Smith chart (S11)": "smith",
         }.get(self._view_var.get(), "re_im")
         try:
             z0_ohm = float(self._z0_var.get())
@@ -593,15 +605,26 @@ class MainWindow:
             self._z0_var.set("50.0")
             z0_ohm = 50.0
 
-        warnings = plot_frequency_quantity(
-            self._axes,
-            visible_entries,
-            quantity=quantity,
-            view=view,
-            z0_ohm=z0_ohm,
-            x_scale=self._xscale_var.get().lower(),
-            y_scale=self._yscale_var.get().lower(),
-        )
+        x_scale = self._xscale_var.get().lower()
+        y_scale = self._yscale_var.get().lower()
+        self._axes.set_aspect("auto")  # undo the Smith chart's square aspect
+        # S21 has its own plot (View is ignored); the Smith chart always shows S11.
+        if quantity == "s21":
+            warnings = plot_s21(
+                self._axes, visible_entries,
+                normalize=self._s21_normalize_var.get(), x_scale=x_scale,
+            )
+        elif view == "smith":
+            warnings = plot_smith_chart(self._axes, visible_entries)
+        elif view == "complex":
+            warnings = plot_complex_plane(
+                self._axes, visible_entries, quantity=quantity, z0_ohm=z0_ohm
+            )
+        else:
+            warnings = plot_frequency_quantity(
+                self._axes, visible_entries, quantity=quantity, view=view,
+                z0_ohm=z0_ohm, x_scale=x_scale, y_scale=y_scale,
+            )
         for warning in warnings:
             self.log_message(warning, level="WARN")
         self._refresh_legend()
