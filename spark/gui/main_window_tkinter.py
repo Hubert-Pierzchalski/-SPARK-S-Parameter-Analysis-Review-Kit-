@@ -55,6 +55,7 @@ class MainWindow:
         self._editing_item: str | None = None
 
         self._quantity_var = tk.StringVar(value="s11")
+        self._plot_mode_var = tk.StringVar(value="frequency")
         self._view_var = tk.StringVar(value="re_im")
         self._z0_var = tk.StringVar(value="50.0")
         self._xscale_var = tk.StringVar(value="linear")
@@ -179,14 +180,16 @@ class MainWindow:
         controls = ttk.Frame(plot_container)
         controls.pack(fill=tk.X, pady=(0, 4))
 
+        self._add_combo(controls, "Plot:", self._plot_mode_var, [
+            ("Frequency response", "frequency"), ("Complex plane", "complex")
+        ], self._on_plot_option_changed)
         self._add_combo(controls, "Quantity:", self._quantity_var, [
             ("S11", "s11"), ("Impedance Z", "z"), ("Admittance Y", "y")
-        ], self._on_quantity_changed)
+        ], self._on_plot_option_changed)
         self._add_combo(controls, "View:", self._view_var, [
             ("Re & Im vs f", "re_im"), ("Magnitude vs f", "mag"),
-            ("Real vs f", "re"), ("Imaginary vs f", "im"),
-            ("Complex plane (Im vs Re)", "complex_plane"),
-        ], self._on_view_changed, width=22)
+            ("Real vs f", "re"), ("Imaginary vs f", "im")
+        ], self._on_plot_option_changed)
 
         ttk.Label(controls, text="Z0 [Ω]:").pack(side=tk.LEFT, padx=(8, 2))
         z0_spin = ttk.Spinbox(
@@ -270,19 +273,31 @@ class MainWindow:
         variable: tk.StringVar,
         choices: list[tuple[str, str]],
         callback,
-        width: int = 12,
     ) -> None:
         ttk.Label(parent, text=label).pack(side=tk.LEFT, padx=(8, 2))
-        combo = ttk.Combobox(
-            parent, textvariable=variable, values=[value for _name, value in choices],
-            state="readonly", width=width
-        )
-        # Display labels while retaining the selected data value.
+
         display_to_value = {name: value for name, value in choices}
         value_to_display = {value: name for name, value in choices}
-        combo.configure(values=list(display_to_value))
-        variable.set(value_to_display.get(variable.get(), choices[0][0]))
-        combo.bind("<<ComboboxSelected>>", lambda _event: callback())
+        display_var = tk.StringVar(
+            master=parent,
+            value=value_to_display.get(variable.get(), choices[0][0]),
+        )
+
+        combo = ttk.Combobox(
+            parent,
+            textvariable=display_var,
+            values=list(display_to_value),
+            state="readonly",
+            width=16,
+        )
+
+        def on_selected(_event=None) -> None:
+            # Keep the application state in its canonical internal form
+            # (e.g. "s11"), while showing a human-readable label in the UI.
+            variable.set(display_to_value[display_var.get()])
+            callback()
+
+        combo.bind("<<ComboboxSelected>>", on_selected)
         combo.pack(side=tk.LEFT)
 
     def log_message(self, message: str, *, level: str = "INFO") -> None:
@@ -574,37 +589,14 @@ class MainWindow:
     # ------------------------------------------------------------------
     # Plot and legend
     # ------------------------------------------------------------------
-    def _on_quantity_changed(self) -> None:
-        if (
-            self._quantity_var.get() == "S11"
-            and self._view_var.get() == "Complex plane (Im vs Re)"
-        ):
-            self._view_var.set("Re & Im vs f")
-            self.log_message("Switched View to Re & Im vs f for S11.")
-        self._redraw_plot()
-
-    def _on_view_changed(self) -> None:
-        if (
-            self._view_var.get() == "Complex plane (Im vs Re)"
-            and self._quantity_var.get() == "S11"
-        ):
-            self._quantity_var.set("Impedance Z")
-            self.log_message("Switched Quantity to Impedance Z for Complex plane view.")
-        self._redraw_plot()
-
     def _on_plot_option_changed(self, _event: tk.Event | None = None) -> None:
         self._redraw_plot()
 
     def _redraw_plot(self) -> None:
         visible_entries = [entry for entry in self._entries if entry.visible]
-        quantity = {
-            "S11": "s11", "Impedance Z": "z", "Admittance Y": "y"
-        }.get(self._quantity_var.get(), "s11")
-        view = {
-            "Re & Im vs f": "re_im", "Magnitude vs f": "mag",
-            "Real vs f": "re", "Imaginary vs f": "im",
-            "Complex plane (Im vs Re)": "complex_plane",
-        }.get(self._view_var.get(), "re_im")
+        quantity = self._quantity_var.get()
+        plot_mode = self._plot_mode_var.get()
+
         try:
             z0_ohm = float(self._z0_var.get())
             if z0_ohm <= 0:
@@ -614,30 +606,25 @@ class MainWindow:
             self._z0_var.set("50.0")
             z0_ohm = 50.0
 
-        x_scale = self._xscale_var.get().lower()
-        y_scale = self._yscale_var.get().lower()
-        if view == "complex_plane":
-            if quantity == "s11":
-                quantity = "z"
-                self._quantity_var.set("Impedance Z")
+        if plot_mode == "complex":
             warnings = plot_complex_plane(
                 self._axes,
                 visible_entries,
                 quantity=quantity,
                 z0_ohm=z0_ohm,
-                x_scale=x_scale,
-                y_scale=y_scale,
             )
         else:
+            view = self._view_var.get()
             warnings = plot_frequency_quantity(
                 self._axes,
                 visible_entries,
                 quantity=quantity,
                 view=view,
                 z0_ohm=z0_ohm,
-                x_scale=x_scale,
-                y_scale=y_scale,
+                x_scale=self._xscale_var.get().lower(),
+                y_scale=self._yscale_var.get().lower(),
             )
+
         for warning in warnings:
             self.log_message(warning, level="WARN")
         self._refresh_legend()

@@ -329,12 +329,133 @@ def plot_frequency_quantity(
     )
     ax.set_xlabel(r"$f$ [GHz]", fontfamily="serif")
     ax.set_ylabel(ylabel, fontfamily="serif")
-    _apply_group_title(ax, base_title, groups)
+
+    if len(groups) == 1:
+        only_group = next(iter(groups))
+        ax.set_title(f"{base_title} — {only_group}", fontfamily="serif")
+    elif multiple_groups:
+        ax.set_title(f"{base_title} (multiple groups)", fontfamily="serif")
+    else:
+        ax.set_title(base_title, fontfamily="serif")
+
     _apply_reference_axes_style(ax, x_scale=actual_x_scale, y_scale=actual_y_scale)
     return warnings
 
 
+
 def plot_complex_plane(
+    ax: Axes,
+    entries: Sequence[MeasurementEntry],
+    *,
+    quantity: str = "z",
+    z0_ohm: float = 50.0,
+) -> list[str]:
+    """Plot complex S11, impedance, or admittance in the Re/Im plane.
+
+    For Z and Y, each measurement is converted from its complex S11 data.
+    Admittance is automatically shown in mS when that gives more readable
+    values. Each measurement is a separate trace with its own legend entry.
+    """
+    if quantity not in _VALID_QUANTITIES:
+        raise ValueError(f"Unsupported quantity: {quantity!r}")
+
+    ax.clear()
+    warnings: list[str] = []
+    ordered = _sort_entries_for_plot(entries)
+
+    if not ordered:
+        ax.set_xlabel("Real")
+        ax.set_ylabel("Imaginary")
+        ax.set_title("No measurements selected")
+        _apply_reference_axes_style(ax, x_scale="linear", y_scale="linear")
+        return warnings
+
+    raw_series: list[np.ndarray] = []
+    for entry in ordered:
+        if quantity == "s11":
+            values = np.asarray(entry.measurement.s11, dtype=np.complex128)
+        elif quantity == "z":
+            values, masked = calculate_impedance(
+                entry.measurement.s11, z0_ohm=z0_ohm
+            )
+            if masked:
+                warnings.append(
+                    f"{entry.label}: masked {masked} open-circuit/non-finite Z point(s)."
+                )
+        else:
+            values, masked = s11_to_admittance(
+                entry.measurement.s11, z0_ohm=z0_ohm
+            )
+            if masked:
+                warnings.append(
+                    f"{entry.label}: masked {masked} short-circuit/non-finite Y point(s)."
+                )
+        raw_series.append(values)
+
+    scale_factor = 1.0
+    if quantity == "z":
+        unit = r"$\Omega$"
+        title = rf"Complex impedance ($Z_0 = {z0_ohm:g}\ \Omega$)"
+        x_label = r"$\mathrm{Re}(Z)$ [$\Omega$]"
+        y_label = r"$\mathrm{Im}(Z)$ [$\Omega$]"
+    elif quantity == "y":
+        finite_mags = [
+            float(np.nanmax(np.abs(values)))
+            for values in raw_series
+            if np.any(np.isfinite(values))
+        ]
+        peak_mag = max(finite_mags) if finite_mags else 0.0
+        if 0.0 < peak_mag < 0.1:
+            scale_factor = 1e3
+            unit = "mS"
+        else:
+            unit = "S"
+        title = rf"Complex admittance ($Z_0 = {z0_ohm:g}\ \Omega$)"
+        x_label = rf"$\mathrm{{Re}}(Y)$ [{unit}]"
+        y_label = rf"$\mathrm{{Im}}(Y)$ [{unit}]"
+    else:
+        unit = ""
+        title = r"Complex reflection coefficient $S_{11}$"
+        x_label = r"$\mathrm{Re}(S_{11})$"
+        y_label = r"$\mathrm{Im}(S_{11})$"
+
+    groups = {entry.group for entry in ordered if entry.group}
+    multiple_groups = len(groups) > 1
+    colors = assign_magma_colors([entry.current_ma for entry in ordered])
+
+    for entry, values, color in zip(ordered, raw_series, colors):
+        values = values * scale_factor
+        finite = np.isfinite(values.real) & np.isfinite(values.imag)
+        if not np.any(finite):
+            warnings.append(f"{entry.label}: no finite points available for complex-plane plot.")
+            continue
+
+        legend_text = format_legend_label(
+            entry.label,
+            entry.group,
+            multiple_groups=multiple_groups,
+        )
+        ax.plot(
+            values.real[finite],
+            values.imag[finite],
+            color=color,
+            linewidth=1.2,
+            label=legend_text,
+            zorder=2,
+        )
+
+    ax.axhline(0.0, color="black", linewidth=0.8, alpha=0.65, zorder=1)
+    ax.axvline(0.0, color="black", linewidth=0.8, alpha=0.65, zorder=1)
+    ax.set_xlabel(x_label, fontfamily="serif")
+    ax.set_ylabel(y_label, fontfamily="serif")
+    ax.set_title(title, fontfamily="serif")
+    ax.grid(True, which="major", linestyle=":", linewidth=0.6, alpha=0.7)
+    ax.set_aspect("equal", adjustable="datalim")
+    _apply_reference_axes_style(ax, x_scale="linear", y_scale="linear")
+    return warnings
+
+
+def plot_s11(
     ax: Axes,
     entries: Sequence[MeasurementEntry],
     *,
