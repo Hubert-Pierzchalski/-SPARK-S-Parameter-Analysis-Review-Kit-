@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 
 from spark import __version__
 from spark.gui.models import MeasurementEntry, refresh_entries_metadata
-from spark.gui.plotting import plot_frequency_quantity
+from spark.gui.plotting import plot_complex_plane, plot_frequency_quantity
 from spark.io.vna_loader import Measurement, VnaLoadError, load_vna_file
 
 _COL_CHECK = 0
@@ -229,7 +229,7 @@ class MainWindow(QMainWindow):
         self._combo_quantity.addItem("S11", "s11")
         self._combo_quantity.addItem("Impedance Z", "z")
         self._combo_quantity.addItem("Admittance Y", "y")
-        self._combo_quantity.currentIndexChanged.connect(self._redraw_plot)
+        self._combo_quantity.currentIndexChanged.connect(self._on_quantity_changed)
         controls_row.addWidget(self._combo_quantity)
 
         controls_row.addSpacing(8)
@@ -239,7 +239,8 @@ class MainWindow(QMainWindow):
         self._combo_view.addItem("Magnitude vs f", "mag")
         self._combo_view.addItem("Real vs f", "re")
         self._combo_view.addItem("Imaginary vs f", "im")
-        self._combo_view.currentIndexChanged.connect(self._redraw_plot)
+        self._combo_view.addItem("Complex plane (Im vs Re)", "complex_plane")
+        self._combo_view.currentIndexChanged.connect(self._on_view_changed)
         controls_row.addWidget(self._combo_view)
 
         controls_row.addSpacing(8)
@@ -669,6 +670,28 @@ class MainWindow(QMainWindow):
         self._redraw_plot()
         self.log_message("Cleared all loaded measurements.")
 
+    def _on_quantity_changed(self) -> None:
+        if (
+            self._combo_quantity.currentData() == "s11"
+            and self._combo_view.currentData() == "complex_plane"
+        ):
+            self._combo_view.blockSignals(True)
+            self._combo_view.setCurrentIndex(self._combo_view.findData("re_im"))
+            self._combo_view.blockSignals(False)
+            self.log_message("Switched View to Re & Im vs f for S11.")
+        self._redraw_plot()
+
+    def _on_view_changed(self) -> None:
+        if (
+            self._combo_view.currentData() == "complex_plane"
+            and self._combo_quantity.currentData() == "s11"
+        ):
+            self._combo_quantity.blockSignals(True)
+            self._combo_quantity.setCurrentIndex(self._combo_quantity.findData("z"))
+            self._combo_quantity.blockSignals(False)
+            self.log_message("Switched Quantity to Impedance Z for Complex plane view.")
+        self._redraw_plot()
+
     def _redraw_plot(self) -> None:
         visible_entries = [e for e in self._entries if e.visible]
         quantity = str(self._combo_quantity.currentData() or "s11")
@@ -677,15 +700,30 @@ class MainWindow(QMainWindow):
         x_scale = str(self._combo_xscale.currentData() or "linear")
         y_scale = str(self._combo_yscale.currentData() or "linear")
 
-        warnings = plot_frequency_quantity(
-            self._axes,
-            visible_entries,
-            quantity=quantity,
-            view=view,
-            z0_ohm=z0_ohm,
-            x_scale=x_scale,
-            y_scale=y_scale,
-        )
+        if view == "complex_plane":
+            if quantity == "s11":
+                quantity = "z"
+                self._combo_quantity.blockSignals(True)
+                self._combo_quantity.setCurrentIndex(self._combo_quantity.findData("z"))
+                self._combo_quantity.blockSignals(False)
+            warnings = plot_complex_plane(
+                self._axes,
+                visible_entries,
+                quantity=quantity,
+                z0_ohm=z0_ohm,
+                x_scale=x_scale,
+                y_scale=y_scale,
+            )
+        else:
+            warnings = plot_frequency_quantity(
+                self._axes,
+                visible_entries,
+                quantity=quantity,
+                view=view,
+                z0_ohm=z0_ohm,
+                x_scale=x_scale,
+                y_scale=y_scale,
+            )
         for msg in warnings:
             self.log_message(msg, level="WARN")
 

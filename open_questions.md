@@ -21,6 +21,10 @@ These open questions from [SPEC.md](SPEC.md) (section 7) are currently using the
    - **Question:** Preferred PDF report layout: one page per temperature, or plots only?
    - **Current default:** Plots plus a summary report page (file list, labels, $Z_0$, smoothing settings, fit models and coefficients, $I_{\text{th}}$ table, date, and app version).
    - **PO answer:** _Pending_
+6. **Complex-plane curve rendering style (Story 6)**
+   - **Question:** The reference plot `complex_planeZ_3581_2_VG1_23_99.pdf` uses dots only, while many measurements overlaid at once may reduce visibility. Should the complex-plane view include a display option to switch between **dots only**, **lines only**, and **lines + dots**?
+   - **Current default:** Thin lines + dots.
+   - **PO answer:** _Pending_
 ---
 ## Resolved Setup / Scope Items (M1)
  - **None**

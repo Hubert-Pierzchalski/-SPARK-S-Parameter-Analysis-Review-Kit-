@@ -17,7 +17,7 @@ from matplotlib.figure import Figure
 
 from spark import __version__
 from spark.gui.models import MeasurementEntry, refresh_entries_metadata
-from spark.gui.plotting import plot_frequency_quantity
+from spark.gui.plotting import plot_complex_plane, plot_frequency_quantity
 from spark.io.vna_loader import Measurement, VnaLoadError, load_vna_file
 
 
@@ -181,11 +181,12 @@ class MainWindow:
 
         self._add_combo(controls, "Quantity:", self._quantity_var, [
             ("S11", "s11"), ("Impedance Z", "z"), ("Admittance Y", "y")
-        ], self._on_plot_option_changed)
+        ], self._on_quantity_changed)
         self._add_combo(controls, "View:", self._view_var, [
             ("Re & Im vs f", "re_im"), ("Magnitude vs f", "mag"),
-            ("Real vs f", "re"), ("Imaginary vs f", "im")
-        ], self._on_plot_option_changed)
+            ("Real vs f", "re"), ("Imaginary vs f", "im"),
+            ("Complex plane (Im vs Re)", "complex_plane"),
+        ], self._on_view_changed, width=22)
 
         ttk.Label(controls, text="Z0 [Ω]:").pack(side=tk.LEFT, padx=(8, 2))
         z0_spin = ttk.Spinbox(
@@ -269,11 +270,12 @@ class MainWindow:
         variable: tk.StringVar,
         choices: list[tuple[str, str]],
         callback,
+        width: int = 12,
     ) -> None:
         ttk.Label(parent, text=label).pack(side=tk.LEFT, padx=(8, 2))
         combo = ttk.Combobox(
             parent, textvariable=variable, values=[value for _name, value in choices],
-            state="readonly", width=12
+            state="readonly", width=width
         )
         # Display labels while retaining the selected data value.
         display_to_value = {name: value for name, value in choices}
@@ -572,6 +574,24 @@ class MainWindow:
     # ------------------------------------------------------------------
     # Plot and legend
     # ------------------------------------------------------------------
+    def _on_quantity_changed(self) -> None:
+        if (
+            self._quantity_var.get() == "S11"
+            and self._view_var.get() == "Complex plane (Im vs Re)"
+        ):
+            self._view_var.set("Re & Im vs f")
+            self.log_message("Switched View to Re & Im vs f for S11.")
+        self._redraw_plot()
+
+    def _on_view_changed(self) -> None:
+        if (
+            self._view_var.get() == "Complex plane (Im vs Re)"
+            and self._quantity_var.get() == "S11"
+        ):
+            self._quantity_var.set("Impedance Z")
+            self.log_message("Switched Quantity to Impedance Z for Complex plane view.")
+        self._redraw_plot()
+
     def _on_plot_option_changed(self, _event: tk.Event | None = None) -> None:
         self._redraw_plot()
 
@@ -582,7 +602,8 @@ class MainWindow:
         }.get(self._quantity_var.get(), "s11")
         view = {
             "Re & Im vs f": "re_im", "Magnitude vs f": "mag",
-            "Real vs f": "re", "Imaginary vs f": "im"
+            "Real vs f": "re", "Imaginary vs f": "im",
+            "Complex plane (Im vs Re)": "complex_plane",
         }.get(self._view_var.get(), "re_im")
         try:
             z0_ohm = float(self._z0_var.get())
@@ -593,15 +614,30 @@ class MainWindow:
             self._z0_var.set("50.0")
             z0_ohm = 50.0
 
-        warnings = plot_frequency_quantity(
-            self._axes,
-            visible_entries,
-            quantity=quantity,
-            view=view,
-            z0_ohm=z0_ohm,
-            x_scale=self._xscale_var.get().lower(),
-            y_scale=self._yscale_var.get().lower(),
-        )
+        x_scale = self._xscale_var.get().lower()
+        y_scale = self._yscale_var.get().lower()
+        if view == "complex_plane":
+            if quantity == "s11":
+                quantity = "z"
+                self._quantity_var.set("Impedance Z")
+            warnings = plot_complex_plane(
+                self._axes,
+                visible_entries,
+                quantity=quantity,
+                z0_ohm=z0_ohm,
+                x_scale=x_scale,
+                y_scale=y_scale,
+            )
+        else:
+            warnings = plot_frequency_quantity(
+                self._axes,
+                visible_entries,
+                quantity=quantity,
+                view=view,
+                z0_ohm=z0_ohm,
+                x_scale=x_scale,
+                y_scale=y_scale,
+            )
         for warning in warnings:
             self.log_message(warning, level="WARN")
         self._refresh_legend()
