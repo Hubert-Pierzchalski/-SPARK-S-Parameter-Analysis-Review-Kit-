@@ -9,7 +9,9 @@ from matplotlib.ticker import AutoMinorLocator
 import numpy as np
 
 from spark.analysis.impedance import (
+    admittance_display_scale,
     calculate_impedance,
+    complex_plane_points,
     quantity_view_arrays,
     s11_to_admittance,
 )
@@ -79,6 +81,105 @@ def _sort_entries_for_plot(
             e.measurement.suffix,
         ),
     )
+
+
+def _compute_quantity_series(
+    ordered: Sequence[MeasurementEntry],
+    quantity: str,
+    z0_ohm: float,
+) -> tuple[list[np.ndarray], list[str], float, str]:
+    """Compute S11, Z, or Y arrays with singularity warnings and display unit scaling."""
+    raw_series: list[np.ndarray] = []
+    warnings: list[str] = []
+
+    for entry in ordered:
+        if quantity == "s11":
+            values = entry.measurement.s11
+            masked = 0
+        elif quantity == "z":
+            values, masked = calculate_impedance(entry.measurement.s11, z0_ohm=z0_ohm)
+            if masked > 0:
+                warnings.append(
+                    f"{entry.label}: masked {masked} open-circuit/non-finite Z point(s)."
+                )
+        else:
+            values, masked = s11_to_admittance(entry.measurement.s11, z0_ohm=z0_ohm)
+            if masked > 0:
+                warnings.append(
+                    f"{entry.label}: masked {masked} short-circuit/non-finite Y point(s)."
+                )
+        raw_series.append(values)
+
+    if quantity == "z":
+        return raw_series, warnings, 1.0, r"$\Omega$"
+    if quantity == "y":
+        scale_factor, unit = admittance_display_scale(raw_series)
+        return raw_series, warnings, scale_factor, unit
+    return raw_series, warnings, 1.0, ""
+
+
+def _linthresh_for_quantity(quantity: str, unit: str) -> float:
+    """Choose a sensible symlog linear threshold for the active quantity and unit."""
+    if quantity == "z":
+        return 1.0
+    if quantity == "y":
+        return 0.5 if unit == "mS" else 1e-3
+    return 0.05
+
+
+def _apply_axis_scales(
+    ax: Axes,
+    combined_x: np.ndarray,
+    combined_y: np.ndarray,
+    *,
+    x_scale: str,
+    y_scale: str,
+    linthresh_x: float,
+    linthresh_y: float,
+) -> tuple[str, str, list[str]]:
+    """Apply linear/log scales, falling back to symlog whenever data includes <= 0."""
+    warnings: list[str] = []
+
+    actual_x_scale = "linear"
+    if x_scale == "log":
+        if has_non_positive(combined_x):
+            ax.set_xscale("symlog", linthresh=linthresh_x)
+            actual_x_scale = "symlog"
+            warnings.append(
+                "X-axis data includes values <= 0; switched X scale from log to symlog."
+            )
+        else:
+            ax.set_xscale("log")
+            actual_x_scale = "log"
+    else:
+        ax.set_xscale("linear")
+
+    actual_y_scale = "linear"
+    if y_scale == "log":
+        if has_non_positive(combined_y):
+            ax.set_yscale("symlog", linthresh=linthresh_y)
+            actual_y_scale = "symlog"
+            warnings.append(
+                "Y-axis data includes values <= 0; switched Y scale from log to symlog."
+            )
+        else:
+            ax.set_yscale("log")
+            actual_y_scale = "log"
+    else:
+        ax.set_yscale("linear")
+
+    return actual_x_scale, actual_y_scale, warnings
+
+
+def _apply_group_title(ax: Axes, base_title: str, groups: set[str]) -> None:
+    """Set the plot title according to single-group vs multi-group selection."""
+    if len(groups) == 1:
+        only_group = next(iter(groups))
+        ax.set_title(f"{base_title} — {only_group}", fontfamily="serif")
+    elif len(groups) > 1:
+        ax.set_title(f"{base_title} (multiple groups)", fontfamily="serif")
+    else:
+        ax.set_title(base_title, fontfamily="serif")
 
 
 def _quantity_labels(
@@ -151,8 +252,6 @@ def plot_frequency_quantity(
         raise ValueError(f"Unsupported view: {view!r}")
 
     ax.clear()
-    warnings: list[str] = []
-
     ordered = _sort_entries_for_plot(entries)
     if not ordered:
         ylabel, _ = _quantity_labels(quantity, view, unit="S", z0_ohm=z0_ohm)
@@ -160,44 +259,13 @@ def plot_frequency_quantity(
         ax.set_ylabel(ylabel, fontfamily="serif")
         ax.set_title("No measurements selected", fontfamily="serif")
         _apply_reference_axes_style(ax, x_scale="linear", y_scale="linear")
-        return warnings
+        return []
 
-    raw_series: list[np.ndarray] = []
-    for entry in ordered:
-        if quantity == "s11":
-            values = entry.measurement.s11
-            masked = 0
-        elif quantity == "z":
-            values, masked = calculate_impedance(entry.measurement.s11, z0_ohm=z0_ohm)
-            if masked > 0:
-                warnings.append(
-                    f"{entry.label}: masked {masked} open-circuit/non-finite Z point(s)."
-                )
-        else:
-            values, masked = s11_to_admittance(entry.measurement.s11, z0_ohm=z0_ohm)
-            if masked > 0:
-                warnings.append(
-                    f"{entry.label}: masked {masked} short-circuit/non-finite Y point(s)."
-                )
-        raw_series.append(values)
-
-    unit = ""
-    y_scale_factor = 1.0
-    if quantity == "z":
-        unit = r"$\Omega$"
-    elif quantity == "y":
-        finite_mags = [
-            float(np.nanmax(np.abs(arr)))
-            for arr in raw_series
-            if np.any(np.isfinite(arr))
-        ]
-        peak_mag = max(finite_mags) if finite_mags else 0.0
-        if 0.0 < peak_mag < 0.1:
-            y_scale_factor = 1e3
-            unit = "mS"
-        else:
-            unit = "S"
-
+    raw_series, warnings, y_scale_factor, unit = _compute_quantity_series(
+        ordered,
+        quantity,
+        z0_ohm,
+    )
     groups = {e.group for e in ordered if e.group}
     multiple_groups = len(groups) > 1
     colors = assign_magma_colors([e.current_ma for e in ordered])
@@ -242,38 +310,16 @@ def plot_frequency_quantity(
     ):
         ax.axhline(0.0, color="black", linestyle="--", linewidth=1.2, zorder=1)
 
-    actual_x_scale = "linear"
-    if x_scale == "log":
-        if has_non_positive(combined_x):
-            ax.set_xscale("symlog", linthresh=0.1)
-            actual_x_scale = "symlog"
-            warnings.append(
-                "X-axis has values <= 0 GHz; switched X scale from log to symlog."
-            )
-        else:
-            ax.set_xscale("log")
-            actual_x_scale = "log"
-    else:
-        ax.set_xscale("linear")
-
-    linthresh_y = (
-        1.0
-        if quantity == "z"
-        else (0.5 if (quantity == "y" and unit == "mS") else (1e-3 if quantity == "y" else 0.05))
+    actual_x_scale, actual_y_scale, scale_warnings = _apply_axis_scales(
+        ax,
+        combined_x,
+        combined_y,
+        x_scale=x_scale,
+        y_scale=y_scale,
+        linthresh_x=0.1,
+        linthresh_y=_linthresh_for_quantity(quantity, unit),
     )
-    actual_y_scale = "linear"
-    if y_scale == "log":
-        if has_non_positive(combined_y):
-            ax.set_yscale("symlog", linthresh=linthresh_y)
-            actual_y_scale = "symlog"
-            warnings.append(
-                "Y-axis data includes values <= 0; switched Y scale from log to symlog."
-            )
-        else:
-            ax.set_yscale("log")
-            actual_y_scale = "log"
-    else:
-        ax.set_yscale("linear")
+    warnings.extend(scale_warnings)
 
     ylabel, base_title = _quantity_labels(
         quantity,
@@ -413,16 +459,144 @@ def plot_s11(
     ax: Axes,
     entries: Sequence[MeasurementEntry],
     *,
-    view: str = "re_im",
+    quantity: str = "z",
+    z0_ohm: float = 50.0,
     x_scale: str = "linear",
     y_scale: str = "linear",
 ) -> list[str]:
-    """Render S11 traces onto ``ax`` and return any scale/plot warning messages."""
-    return plot_frequency_quantity(
+    """Render Z(f) or Y(f) in the complex plane (Im vs Re) with start/end markers."""
+    if quantity not in ("z", "y"):
+        raise ValueError(f"Complex-plane plot supports 'z' or 'y', got {quantity!r}")
+
+    ax.clear()
+    ordered = _sort_entries_for_plot(entries)
+    symbol = "Z" if quantity == "z" else "Y"
+    default_unit = r"$\Omega$" if quantity == "z" else "S"
+
+    if not ordered:
+        ax.set_xlabel(rf"$\mathrm{{Re}}({symbol})$ [{default_unit}]", fontfamily="serif")
+        ax.set_ylabel(rf"$\mathrm{{Im}}({symbol})$ [{default_unit}]", fontfamily="serif")
+        ax.set_title("No measurements selected", fontfamily="serif")
+        ax.grid(True, linestyle=":", linewidth=0.6, alpha=0.6, zorder=0)
+        _apply_reference_axes_style(ax, x_scale="linear", y_scale="linear")
+        return []
+
+    raw_series, warnings, scale_factor, unit = _compute_quantity_series(
+        ordered,
+        quantity,
+        z0_ohm,
+    )
+    groups = {e.group for e in ordered if e.group}
+    multiple_groups = len(groups) > 1
+    colors = assign_magma_colors([e.current_ma for e in ordered])
+
+    all_x: list[np.ndarray] = []
+    all_y: list[np.ndarray] = []
+    freq_ranges_ghz: list[tuple[float, float]] = []
+
+    for entry, series, color in zip(ordered, raw_series, colors):
+        curve = complex_plane_points(series * scale_factor, entry.measurement.freq_hz)
+        if curve is None:
+            warnings.append(
+                f"{entry.label}: no finite {symbol} points available for complex-plane plot."
+            )
+            continue
+
+        legend_text = format_legend_label(
+            entry.label,
+            entry.group,
+            multiple_groups=multiple_groups,
+        )
+        all_x.append(curve.re)
+        all_y.append(curve.im)
+        freq_ranges_ghz.append(
+            (curve.start_freq_hz * 1e-9, curve.end_freq_hz * 1e-9)
+        )
+
+        # Thin line with dots; legend uses only this Line2D handle for external legend sync.
+        ax.plot(
+            curve.re,
+            curve.im,
+            color=color,
+            linestyle="-",
+            linewidth=0.9,
+            marker=".",
+            markersize=3.0,
+            label=legend_text,
+            zorder=2,
+        )
+        # Start frequency marker (filled circle with dark edge).
+        ax.plot(
+            [curve.start_re],
+            [curve.start_im],
+            color=color,
+            linestyle="none",
+            marker="o",
+            markersize=6.0,
+            markerfacecolor=color,
+            markeredgecolor="black",
+            markeredgewidth=0.7,
+            label="_nolegend_",
+            zorder=4,
+        )
+        # End frequency marker (open square outlined in curve colour).
+        ax.plot(
+            [curve.end_re],
+            [curve.end_im],
+            color=color,
+            linestyle="none",
+            marker="s",
+            markersize=6.0,
+            markerfacecolor="white",
+            markeredgecolor=color,
+            markeredgewidth=1.4,
+            label="_nolegend_",
+            zorder=4,
+        )
+
+    ax.set_xlabel(rf"$\mathrm{{Re}}({symbol})$ [{unit}]", fontfamily="serif")
+    ax.set_ylabel(rf"$\mathrm{{Im}}({symbol})$ [{unit}]", fontfamily="serif")
+    ax.grid(True, linestyle=":", linewidth=0.6, alpha=0.6, zorder=0)
+
+    if not all_x:
+        ax.set_title(f"{symbol} complex plane (no finite points)", fontfamily="serif")
+        _apply_reference_axes_style(ax, x_scale="linear", y_scale="linear")
+        return warnings
+
+    combined_x = np.concatenate(all_x)
+    combined_y = np.concatenate(all_y)
+    finite_x = combined_x[np.isfinite(combined_x)]
+    finite_y = combined_y[np.isfinite(combined_y)]
+
+    # Draw zero reference axes when zero falls inside the data range.
+    if finite_y.size > 0 and float(finite_y.min()) <= 0.0 <= float(finite_y.max()):
+        ax.axhline(0.0, color="black", linestyle="--", linewidth=0.8, alpha=0.5, zorder=1)
+    if finite_x.size > 0 and float(finite_x.min()) <= 0.0 <= float(finite_x.max()):
+        ax.axvline(0.0, color="black", linestyle="--", linewidth=0.8, alpha=0.5, zorder=1)
+
+    linthresh = _linthresh_for_quantity(quantity, unit)
+    actual_x_scale, actual_y_scale, scale_warnings = _apply_axis_scales(
         ax,
-        entries,
-        quantity="s11",
-        view=view,
+        combined_x,
+        combined_y,
         x_scale=x_scale,
         y_scale=y_scale,
+        linthresh_x=linthresh,
+        linthresh_y=linthresh,
     )
+    warnings.extend(scale_warnings)
+
+    first_start, first_end = freq_ranges_ghz[0]
+    same_range = all(
+        np.isclose(s, first_start, atol=1e-6) and np.isclose(e, first_end, atol=1e-6)
+        for s, e in freq_ranges_ghz[1:]
+    )
+    if same_range:
+        marker_key = rf"● {first_start:g} GHz, □ {first_end:g} GHz"
+    else:
+        marker_key = r"● $f_{\min}$, □ $f_{\max}$"
+
+    base_title = rf"${symbol}$ complex plane ({marker_key}, $Z_0 = {z0_ohm:g}\ \Omega$)"
+    _apply_group_title(ax, base_title, groups)
+    _apply_reference_axes_style(ax, x_scale=actual_x_scale, y_scale=actual_y_scale)
+    return warnings
