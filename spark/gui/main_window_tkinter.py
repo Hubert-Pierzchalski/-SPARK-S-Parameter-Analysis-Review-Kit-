@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
@@ -14,8 +15,12 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.colors import to_hex
 from matplotlib.figure import Figure
+import numpy as np
 
 from spark import __version__
+from spark.analysis.bandwidth import SMOOTH_POINTS, bandwidth_crossing, bandwidth_model_fit
+from spark.analysis.fitting import MODELS, evaluate, fit_curve
+from spark.analysis.s21 import REFERENCE_POINTS
 from spark.gui.models import MeasurementEntry, refresh_entries_metadata
 from spark.gui.plotting import (
     plot_complex_plane,
@@ -66,6 +71,9 @@ class MainWindow:
         self._yscale_var = tk.StringVar(value="linear")
         self._include_suffix_var = tk.BooleanVar(value=False)
         self._s21_normalize_var = tk.BooleanVar(value=False)
+        self._fit_model_var = tk.StringVar(value="Linear")
+        self._fit_allowed = False  # True when the plot shows y versus x (not Smith / complex)
+        self._results: list[list[str]] = []  # header row + data rows shown in Results
 
         self._build_menu()
         self._build_ui()
@@ -214,6 +222,20 @@ class MainWindow:
             command=self._on_plot_option_changed,
         ).pack(side=tk.LEFT, padx=(8, 0))
 
+        # Story 9 (bandwidth) and Story 10 (curve fit) controls.
+        analysis = ttk.Frame(plot_container)
+        analysis.pack(fill=tk.X, pady=(0, 4))
+        ttk.Button(analysis, text="−3 dB bandwidth (A & B)",
+                   command=self._compute_bandwidth).pack(side=tk.LEFT, padx=(8, 0))
+        self._add_combo(analysis, "Fit:", self._fit_model_var,
+                        [(name, name) for name in MODELS], lambda: None)
+        ttk.Button(analysis, text="Fit visible range",
+                   command=self._fit_visible_range).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Button(analysis, text="Clear fits",
+                   command=self._redraw_plot).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Button(analysis, text="Save results…",
+                   command=self._save_results).pack(side=tk.LEFT, padx=(4, 0))
+
         self._figure = Figure(figsize=(7.5, 5.2), dpi=100)
         self._axes = self._figure.add_subplot(111)
         self._canvas = FigureCanvasTkAgg(self._figure, master=plot_container)
@@ -237,6 +259,27 @@ class MainWindow:
         self._log_box.configure(yscrollcommand=log_scroll.set)
         self._log_box.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         log_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        results_frame = ttk.Frame(bottom, padding=(3, 3, 3, 0))
+        bottom.add(results_frame, weight=3)
+        ttk.Label(results_frame, text="Results:").pack(anchor=tk.W)
+        results_text_frame = ttk.Frame(results_frame)
+        results_text_frame.pack(fill=tk.BOTH, expand=True)
+        results_text_frame.rowconfigure(0, weight=1)
+        results_text_frame.columnconfigure(0, weight=1)
+        self._results_box = tk.Text(results_text_frame, height=7, wrap=tk.NONE, state=tk.DISABLED)
+        results_scroll_y = ttk.Scrollbar(
+            results_text_frame, orient=tk.VERTICAL, command=self._results_box.yview
+        )
+        results_scroll_x = ttk.Scrollbar(
+            results_text_frame, orient=tk.HORIZONTAL, command=self._results_box.xview
+        )
+        self._results_box.configure(
+            yscrollcommand=results_scroll_y.set, xscrollcommand=results_scroll_x.set
+        )
+        self._results_box.grid(row=0, column=0, sticky="nsew")
+        results_scroll_y.grid(row=0, column=1, sticky="ns")
+        results_scroll_x.grid(row=1, column=0, sticky="ew")
 
         legend_frame = ttk.Frame(bottom, padding=(3, 3, 5, 0))
         bottom.add(legend_frame, weight=1)
@@ -608,6 +651,7 @@ class MainWindow:
         x_scale = self._xscale_var.get().lower()
         y_scale = self._yscale_var.get().lower()
         self._axes.set_aspect("auto")  # undo the Smith chart's square aspect
+        self._fit_allowed = quantity == "s21" or view not in ("smith", "complex")
         # S21 has its own plot (View is ignored); the Smith chart always shows S11.
         if quantity == "s21":
             warnings = plot_s21(
@@ -674,6 +718,98 @@ class MainWindow:
             direction = -1 if event.delta > 0 else 1
         self._legend_canvas.yview_scroll(direction, "units")
         return "break"
+
+    # ------------------------------------------------------------------
+    # Story 9: -3 dB bandwidth, Story 10: curve fitting, shared Results panel
+    # ------------------------------------------------------------------
+    def _compute_bandwidth(self) -> None:
+        """Method A and Method B side by side for every visible measurement."""
+        rows = [["Measurement", "A: crossing [GHz]", "B: model fit [GHz]", "B − A [GHz]",
+                 "fr [GHz]", "gamma [1/ns]", "fp [GHz]"]]
+        for entry in (e for e in self._entries if e.visible):
+            m = entry.measurement
+            f_a = bandwidth_crossing(m.freq_hz, m.s21)
+            f_b, params = bandwidth_model_fit(m.freq_hz, m.s21)
+            no_crossing = ["A"] if np.isnan(f_a) else []
+            if params is None:
+                self.log_message(f"{entry.label}: Method B fit did not converge.", level="WARN")
+            elif np.isnan(f_b):
+                no_crossing.append("B")
+            if no_crossing:
+                self.log_message(
+                    f"{entry.label}: no -3 dB crossing inside the measured range "
+                    f"(method {' and '.join(no_crossing)}).", level="WARN",
+                )
+            fitted = params[1:] if params else (np.nan,) * 3
+            rows.append([entry.label, *(f"{v:.4g}" for v in (f_a, f_b, f_b - f_a, *fitted))])
+        self._show_results(rows)
+        self.log_message(
+            f"Bandwidth: A = -3 dB crossing of S21 smoothed over {SMOOTH_POINTS} points, "
+            f"B = laser model fit; both relative to the mean of the {REFERENCE_POINTS} "
+            "lowest-frequency points."
+        )
+
+    def _fit_visible_range(self) -> None:
+        """Fit the chosen model to every curve inside the visible (zoomed) x-range."""
+        if not self._fit_allowed:
+            self.log_message("Fitting works on plots versus frequency, not on the "
+                             "Smith chart or the complex plane.", level="WARN")
+            return
+        model = self._fit_model_var.get()
+        x_min, x_max = sorted(self._axes.get_xlim())
+        x_name = self._axes.get_xlabel().replace("$", "")
+        y_name = self._axes.get_ylabel().replace("$", "")
+        rows = [["Curve", "Model", "a", "b", "c", "d", "R²", "x from", "x to"]]
+        data_lines = [line for line in self._axes.get_lines()
+                      if not line.get_label().startswith("_")]
+        for line in data_lines:
+            x = np.asarray(line.get_xdata(), dtype=float)
+            y = np.asarray(line.get_ydata(), dtype=float)
+            inside = (x >= x_min) & (x <= x_max)
+            try:
+                coeffs, r2 = fit_curve(x[inside], y[inside], model)
+            except ValueError as exc:
+                self.log_message(f"{line.get_label()}: no fit, {exc}.", level="WARN")
+                continue
+            x_fit = np.sort(x[inside])
+            self._axes.plot(x_fit, evaluate(model, coeffs, x_fit), "--", linewidth=2.0,
+                            color=line.get_color(), label="_fit", zorder=3)
+            cells = [f"{c:.6g}" for c in coeffs] + [""] * (4 - len(coeffs))
+            rows.append([line.get_label(), model, *cells, f"{r2:.5f}",
+                         f"{x_min:.6g}", f"{x_max:.6g}"])
+        self._canvas.draw_idle()
+        self._show_results(rows)
+        self.log_message(f"Fit {model}: {MODELS[model]}, x = {x_name}, y = {y_name}. "
+                         "Zoom in with the toolbar to choose the section to fit.")
+
+    def _show_results(self, rows: list[list[str]]) -> None:
+        """Show rows as an aligned table in the Results panel and keep them for saving."""
+        self._results = rows
+        widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+        text = "\n".join("  ".join(cell.ljust(w) for cell, w in zip(row, widths))
+                          for row in rows)
+        self._results_box.configure(state=tk.NORMAL)
+        self._results_box.delete("1.0", tk.END)
+        self._results_box.insert(tk.END, text)
+        self._results_box.xview_moveto(0.0)  # always show the first column
+        self._results_box.yview_moveto(0.0)
+        self._results_box.configure(state=tk.DISABLED)
+
+    def _save_results(self) -> None:
+        if len(self._results) < 2:
+            messagebox.showinfo("Save results", "There are no results to save yet.",
+                                parent=self.root)
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="Save results", defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+            initialdir=self._last_dir,
+        )
+        if not path:
+            return
+        with open(path, "w", newline="", encoding="utf-8-sig") as file:
+            csv.writer(file).writerows(self._results)
+        self.log_message(f"Results saved to {path}.")
 
     def _reset_zoom(self) -> None:
         self._toolbar.home()
